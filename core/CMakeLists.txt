@@ -35,6 +35,13 @@ elseif(APPLE OR UNIX)
     target_compile_definitions(camlidar_core PRIVATE _POSIX_C_SOURCE=200809L)
 endif()
 
+if(APPLE)
+    # Eigen 3.4.0 expects alloca to be predeclared; newer Apple SDKs stopped
+    # leaking the declaration from libc headers (Xcode 15+). PUBLIC: the
+    # consumers (tests, app targets) include Eigen headers as well.
+    target_compile_options(camlidar_core PUBLIC -include alloca.h)
+endif()
+
 # Warnings-as-errors applies to core sources only; test TUs (doctest) stay
 # advisory so a third-party header cannot block the test suite.
 if(CAMLIDAR_WARNINGS_AS_ERRORS)
