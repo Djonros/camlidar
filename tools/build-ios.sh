@@ -25,11 +25,13 @@ echo "== Bundle xcframework =="
 mkdir -p "${XCFW_DIR}"
 rm -rf "${XCFW_DIR}/CamlidarCore.xcframework"
 
-# Static libraries from the two slices.
-DEV_LIB="${BUILD_ROOT}/arm64/core/libcamlidar_core.a"
-SIM_LIB="${BUILD_ROOT}/sim-arm64/core/libcamlidar_core.a"
-test -f "${DEV_LIB}"
-test -f "${SIM_LIB}"
+# Static libraries from the two slices. The Xcode generator stores them in a
+# per-platform configuration subdirectory (e.g. Release-iphoneos), so locate
+# by name instead of a fixed path.
+DEV_LIB="$(find "${BUILD_ROOT}/arm64/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
+SIM_LIB="$(find "${BUILD_ROOT}/sim-arm64/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
+test -n "${DEV_LIB}" || { echo "ERROR: device libcamlidar_core.a not found"; exit 1; }
+test -n "${SIM_LIB}" || { echo "ERROR: simulator libcamlidar_core.a not found"; exit 1; }
 
 # Module map exposes the core headers to Swift/C++ interop as CamlidarCoreCpp.
 MODULEMAP_DIR="$(mktemp -d)"

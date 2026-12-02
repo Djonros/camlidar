@@ -1,5 +1,6 @@
 #include "camlidar/compute/CpuBackend.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <new>
 

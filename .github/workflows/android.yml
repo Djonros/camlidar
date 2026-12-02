@@ -7,6 +7,8 @@ on:
 
 jobs:
   build:
+    # ubuntu-24.04 runners ship the Android SDK (with accepted licenses) and
+    # cmdline-tools; AGP downloads the declared NDK version on demand.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -16,9 +18,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
 
       - name: Assemble debug APK (JNI core included)
         working-directory: platform/android
