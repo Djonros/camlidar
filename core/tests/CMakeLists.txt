@@ -31,3 +31,10 @@ if(Threads_FOUND)
 endif()
 
 add_test(NAME camlidar_core_tests COMMAND camlidar_core_tests)
+
+# The Xcode generator requires a bundle identifier for every target and
+# refuses to sign ad-hoc test bundles without a team. These attributes are
+# ignored by all other generators; ctest still executes the binary directly.
+set_target_properties(camlidar_core_tests PROPERTIES
+    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "ru.camlidar.core.tests"
+    XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO")

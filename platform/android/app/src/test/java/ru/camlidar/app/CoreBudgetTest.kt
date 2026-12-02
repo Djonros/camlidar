@@ -14,7 +14,7 @@ class CoreBudgetTest {
     fun budgetIs40Percent() {
         val total = 8L * 1024 * 1024 * 1024
         val budget = total / 100L * 40L
-        assertEquals(3_355_443_200L, budget)
+        assertEquals(3_435_973_800L, budget)
     }
 
     @Test
