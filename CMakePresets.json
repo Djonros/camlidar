@@ -1,0 +1,101 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "camlidar-base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CAMLIDAR_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "win-x64",
+      "inherits": "camlidar-base",
+      "displayName": "Windows x64 (Ninja + MSVC)",
+      "generator": "Ninja",
+      "condition": { "lhs": "${hostSystemName}", "type": "equals", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "cl.exe"
+      }
+    },
+    {
+      "name": "win-x64-debug",
+      "inherits": "win-x64",
+      "displayName": "Windows x64 Debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "linux-x64",
+      "inherits": "camlidar-base",
+      "displayName": "Linux x64 (system compiler)",
+      "generator": "Ninja",
+      "condition": { "lhs": "${hostSystemName}", "type": "equals", "rhs": "Linux" },
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "ios-arm64",
+      "inherits": "camlidar-base",
+      "displayName": "iOS device arm64 (Xcode)",
+      "generator": "Xcode",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_OSX_SYSROOT": "iphoneos",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "16.0",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "ios-sim-arm64",
+      "inherits": "camlidar-base",
+      "displayName": "iOS simulator arm64 (Xcode)",
+      "generator": "Xcode",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_OSX_SYSROOT": "iphonesimulator",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "16.0",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "android-arm64",
+      "inherits": "camlidar-base",
+      "displayName": "Android arm64-v8a (NDK)",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_NAME": "Android",
+        "CMAKE_ANDROID_ARCH_ABI": "arm64-v8a",
+        "CMAKE_ANDROID_STL_TYPE": "c++_static",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "win-x64", "configurePreset": "win-x64" },
+    { "name": "win-x64-debug", "configurePreset": "win-x64-debug" },
+    { "name": "linux-x64", "configurePreset": "linux-x64" },
+    { "name": "ios-arm64", "configurePreset": "ios-arm64", "configuration": "Release" },
+    { "name": "ios-sim-arm64", "configurePreset": "ios-sim-arm64", "configuration": "Release" },
+    { "name": "android-arm64", "configurePreset": "android-arm64" }
+  ],
+  "testPresets": [
+    {
+      "name": "win-x64",
+      "configurePreset": "win-x64",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "win-x64-debug",
+      "configurePreset": "win-x64-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

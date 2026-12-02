@@ -1,0 +1,59 @@
+# XcodeGen project spec for the Camlidar iOS app.
+#
+# Prerequisites (installed on the Mac): Xcode 15.4+ (Swift 5.10), XcodeGen,
+# CMake + Ninja. tools/build-ios.sh builds the C++ core for device and
+# simulator into build/ios/xcframework/CamlidarCore.xcframework, then runs
+# `xcodegen generate` (the script does it) before building the app.
+name: CamlidarApp
+options:
+  bundleIdPrefix: ru.camlidar
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    CLANG_ENABLE_MODULES: YES
+
+targets:
+  CamlidarApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: CamlidarApp
+    dependencies:
+      - target: CamlidarKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ru.camlidar.app
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+
+  CamlidarKit:
+    type: framework
+    platform: iOS
+    sources:
+      - path: CamlidarKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ru.camlidar.kit
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: YES
+        # Prebuilt static xcframework with the C++ core (built by
+        # tools/build-ios.sh). Linked as a system framework so the umbrella
+        # headers are importable; -lc++ pulls the C++ runtime.
+        FRAMEWORK_SEARCH_PATHS: "$(SRCROOT)/../../build/ios/xcframework"
+        OTHER_LDFLAGS: "$(inherited) -lc++ -framework CamlidarCore"
+
+schemes:
+  CamlidarApp:
+    build:
+      targets:
+        CamlidarApp: all
+    run:
+      config: Debug

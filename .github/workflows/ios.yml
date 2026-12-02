@@ -1,0 +1,38 @@
+name: ios
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build core (device + simulator) and xcframework
+        run: |
+          sudo mkdir -p /usr/local/bin
+          # CMake and Ninja are preinstalled on GitHub macOS runners.
+          cmake --version
+          ninja --version
+          tools/build-ios.sh --skip-tests
+
+      - name: Upload xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamlidarCore.xcframework
+          path: build/ios/xcframework/CamlidarCore.xcframework
+
+      - name: Build app for simulator
+        run: |
+          cd platform/ios
+          xcodebuild -project CamlidarApp.xcodeproj \
+            -scheme CamlidarApp \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            build CODE_SIGNING_ALLOWED=NO

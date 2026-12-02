@@ -1,0 +1,37 @@
+# Build outputs
+build/
+build-*/
+out/
+*.o
+*.obj
+*.lib
+*.a
+*.dylib
+*.dll
+*.so
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+xcuserdata/
+DerivedData/
+*.xcworkspace
+!platform/ios/CamlidarApp/Camlidar.xcworkspace
+
+# Gradle / Android
+.gradle/
+local.properties
+*.apk
+*.aab
+platform/android/app/build/
+platform/android/.cxx/
+platform/android/.idea/
+
+# macOS
+.DS_Store
+
+# Logs and profiling
+*.log
+profiling/

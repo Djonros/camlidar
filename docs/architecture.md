@@ -1,0 +1,96 @@
+# Camlidar — архитектура (инкремент 1: скелет)
+
+## Модули
+
+```
+┌────────────────────────────────────────────────────────────┐
+│ Приложения: SwiftUI (iOS) / Jetpack Compose (Android)      │
+├──────────────────────┬─────────────────────────────────────┤
+│ iOS-мост             │ Android-мост                        │
+│ Swift 5.10,          │ JNI (CamlidarJni.kt ↔               │
+│ Swift/C++ interop,   │ app/src/main/cpp/CamlidarJni.cpp),  │
+│ CamlidarCore         │ System.loadLibrary("camlidar_jni")  │
+│ .xcframework         │                                     │
+├──────────────────────┴─────────────────────────────────────┤
+│ camlidar_core (статическая C++20-библиотека, CMake)        │
+│  ├─ Result/Error      — ошибки без исключений              │
+│  ├─ log/Logger        — фасад + платформенный sink         │
+│  ├─ memory/MemoryBudget — лимит 40% RAM (см. ниже)         │
+│  ├─ io/MappedFile     — mmap (MapViewOfFile / mmap)        │
+│  ├─ compute/          — IComputeBackend + CpuBackend       │
+│  ├─ pipeline/         — chunked-стадии + чекпоинты         │
+│  ├─ geometry/         — Intrinsics/Pose/Mesh (Eigen)       │
+│  └─ export/           — IExporter, PlyWriter               │
+└────────────────────────────────────────────────────────────┘
+```
+
+## Потоки данных (следующие инкременты)
+
+1. **Захват**: ARKit `ARSession` (sceneDepth 256×192, iPhone Pro 12+/iPad Pro)
+   или CameraX + ARCore Depth API (Android, depth-from-motion).
+   Кадры передаются zero-copy: `CVMetalTextureCache` (iOS) / `AHardwareBuffer`
+   (Android) → `IFrameSource` (контракт появляется в capture-инкременте).
+   В ядро идут только невладеющие `ChunkView`/спаны.
+2. **Обработка**: `PipelineRunner` режет поток на чанки (по умолчанию 1 MiB),
+   стадия возвращает `Completed`/`Paused`; при паузе (thermal throttling)
+   состояние сериализуется в mmap-чекпоинт: `[Header 32B][runner][stage][hash]`,
+   FNV-1a-контрольная сумма. Возобновление — `PipelineRunner::resume`,
+   размер входа и размер чанка проверяются (`CheckpointMismatch`).
+3. **Экспорт**: `IExporter` → PLY (готов), OBJ/STL/glTF/USDZ — следующие
+   инкременты. Текстурированный меш — `geometry::Mesh` (владеющие вектора
+   для построения, невладеющие view для ядер).
+
+## Бюджет памяти (жёсткое правило: ≤ 40% RAM)
+
+- Ядро **не** запрашивает ОС. Платформенный адаптер один раз при старте
+  сообщает `total_ram_bytes`:
+  - iOS: `ProcessInfo.physicalMemory` (общая RAM);
+    `os_proc_available_memory()` — для свободного лимита приложения.
+  - Android: `ActivityManager.MemoryInfo.totalMem` (см. `RamInfo.kt`).
+  - Desktop/tests: синтетические значения.
+- `MemoryBudget::reserve/release` — атомарный учёт; переполнение →
+  `CoreError::OutOfMemory`. В capture-инкременте все аллокации ядра
+  проходят через бюджет (allocator hooks).
+- Тайлинг + mmap: тяжёлые массивы не загружаются целиком
+  (`io::MappedFile`, chunk 1 MiB по умолчанию).
+
+## Thermal throttling и пауза
+
+Любой тяжёлый этап — порциями через `IPipelineStage`; runner применяет
+политику `pause_after_chunks`, стадия может pausовать себя
+(`StageStatus::Paused`). Чекпоинт переживает смерть процесса
+(mmap-файл + finalized-флаг через валидный заголовок и hash).
+
+## GPU-абстракция
+
+`compute::IComputeBackend` — dispatch по имени ядра, буферы по id,
+`KernelLaunch` (до 8 буферов + 16 скаляров, `work_items`).
+Правило проекта: **сначала CPU-референс** (`CpuBackend`, синхронный) +
+тест на синтетике; затем Metal (MSL, iOS) / Vulkan compute (GLSL, Android)
+с тестом «GPU == CPU-эталон (допуск указан явно)».
+Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBuffer
+подключаются в capture-инкременте через backend-specific create options.
+
+## Ограничения платформ (зафиксированы)
+
+- **RealityKit PhotogrammetrySession — ТОЛЬКО macOS.** На iOS не вызывается;
+  ObjectCaptureSession (iOS) — только съёмка с гайдами, реконструкция —
+  в ядре или офлайн на Mac.
+- LiDAR: только iOS (sceneDepth ~256×192). Android — ARCore Depth API
+  (depth-from-motion), метрический масштаб из ARCore pose.
+- Лицензии: без AGPL/GPL (OpenMVS, TetGen, части CGAL), без оригинального
+  INRIA 3DGS. См. LICENSES.md.
+
+## Migration notes
+
+- `Result<T,E>` — минимальный C++20-аналог `std::expected` (expected — C++23).
+  При переходе тулчейна на C++23: заменить вызовы, удалить `Result.h`.
+
+## Верифицировано в этом инкременте / переносится
+
+- Windows: configure + build + ctest (48 тест-кейсов, 500 проверок) —
+  выполнено на этой машине.
+- Android/iOS/CI: конфигурации написаны, но **не запускались** (нет Mac,
+  нет Android SDK/JDK 17 на этой машине). Первый прогон — на Mac/CI.
+- Swift/C++ interop: точные build-settings Xcode требует подтверждения на
+  Mac; запасной план — ObjC++ шим с тем же Swift API.

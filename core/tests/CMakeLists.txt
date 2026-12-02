@@ -1,0 +1,33 @@
+set(CAMLIDAR_BUILD_TESTS ON CACHE BOOL "" FORCE)
+
+add_executable(camlidar_core_tests
+    test_main.cpp
+    test_result.cpp
+    test_logger.cpp
+    test_memory_budget.cpp
+    test_mapped_file.cpp
+    test_checkpoint_pipeline.cpp
+    test_ply_writer.cpp
+    test_cpu_backend.cpp
+)
+
+target_include_directories(camlidar_core_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/doctest)
+
+target_link_libraries(camlidar_core_tests
+    PRIVATE
+        camlidar::core
+        camlidar_warnings
+)
+
+# doctest needs exceptions internally; the core library stays exception-free
+# by policy (no throw/try anywhere under core/include and core/src).
+if(MSVC)
+    target_compile_options(camlidar_core_tests PRIVATE /EHsc)
+endif()
+
+find_package(Threads)
+if(Threads_FOUND)
+    target_link_libraries(camlidar_core_tests PRIVATE Threads::Threads)
+endif()
+
+add_test(NAME camlidar_core_tests COMMAND camlidar_core_tests)

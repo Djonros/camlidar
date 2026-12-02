@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Camera capture arrives in the capture increment; declared now so the
+         manifest is final-shaped. ARCore (depth-from-motion) requires it. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="true" />
+    <!-- Depth-from-motion via ARCore Depth API; not a hardware requirement. -->
+    <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
+
+    <application
+        android:label="Camlidar"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@style/Theme.Camlidar"
+        android:hasCode="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- ARCore availability check lands with the ARCore Depth integration. -->
+        <meta-data android:name="com.google.ar.core" android:value="optional" />
+    </application>
+
+</manifest>
