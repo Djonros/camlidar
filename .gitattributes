@@ -3,6 +3,7 @@
 
 # Scripts that must keep LF everywhere (bash on mac/linux CI).
 *.sh text eol=lf
+gradlew text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 
@@ -12,6 +13,7 @@
 *.cmd text eol=crlf
 
 # Binary artifacts: never convert.
+*.jar binary
 *.tar.gz binary
 *.png binary
 *.jpg binary
