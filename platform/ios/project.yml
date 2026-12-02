@@ -38,17 +38,20 @@ targets:
     platform: iOS
     sources:
       - path: CamlidarKit
+    dependencies:
+      # Static xcframework with the C++ core (built by tools/build-ios.sh).
+      # Xcode's build system resolves the platform slice; a bare
+      # -framework flag cannot open .xcframework bundles. Static, so no
+      # embedding; -lc++ pulls the C++ runtime.
+      - framework: ../../build/ios/xcframework/CamlidarCore.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.camlidar.kit
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: YES
-        # Prebuilt static xcframework with the C++ core (built by
-        # tools/build-ios.sh). Linked as a system framework so the umbrella
-        # headers are importable; -lc++ pulls the C++ runtime.
-        FRAMEWORK_SEARCH_PATHS: "$(SRCROOT)/../../build/ios/xcframework"
-        OTHER_LDFLAGS: "$(inherited) -lc++ -framework CamlidarCore"
+        OTHER_LDFLAGS: "$(inherited) -lc++"
 
 schemes:
   CamlidarApp:
