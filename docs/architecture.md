@@ -90,7 +90,9 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 
 - Windows: configure + build + ctest (48 тест-кейсов, 500 проверок) —
   выполнено на этой машине.
-- Android/iOS/CI: конфигурации написаны, но **не запускались** (нет Mac,
-  нет Android SDK/JDK 17 на этой машине). Первый прогон — на Mac/CI.
-- Swift/C++ interop: точные build-settings Xcode требует подтверждения на
-  Mac; запасной план — ObjC++ шим с тем же Swift API.
+- CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
+  — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
+  ios (xcframework + сборка приложения под симулятор) — success.
+- Свифт/C++ interop через CamlidarCore.xcframework — линковка приложения
+  подтверждена CI (сборка под симулятор).
+- На-девайс прогон (камера/глубина) — следующий capture-инкремент.
