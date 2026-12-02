@@ -4,8 +4,9 @@ project(camlidar_jni LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(CAMLIDAR_CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../core)
-set(CAMLIDAR_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
+# cpp -> main -> src -> app -> android -> platform -> repo root: six levels.
+set(CAMLIDAR_CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../core)
+set(CAMLIDAR_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../)
 
 # Extract vendored Eigen (header-only) once per build tree.
 set(_eigen_extract_dir "${CMAKE_BINARY_DIR}/_deps/eigen-3.4.0")

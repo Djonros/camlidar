@@ -7,17 +7,20 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_ROOT="${ROOT_DIR}/build/ios"
-XCFW_DIR="${BUILD_ROOT}/xcframework"
-ARCHIVE_DIR="${BUILD_ROOT}/archives"
+# Binary directories come from CMakePresets.json
+# (binaryDir = ${sourceDir}/build/${presetName}); never override -B here,
+# otherwise cmake --build --preset targets a directory that was never configured.
+DEV_BUILD="${ROOT_DIR}/build/ios-arm64"
+SIM_BUILD="${ROOT_DIR}/build/ios-sim-arm64"
+XCFW_DIR="${ROOT_DIR}/build/ios/xcframework"
 
 echo "== Configure device slice =="
-cmake --preset ios-arm64 -S "${ROOT_DIR}" -B "${BUILD_ROOT}/arm64"
+cmake --preset ios-arm64 -S "${ROOT_DIR}"
 echo "== Build device slice =="
 cmake --build --preset ios-arm64
 
 echo "== Configure simulator slice =="
-cmake --preset ios-sim-arm64 -S "${ROOT_DIR}" -B "${BUILD_ROOT}/sim-arm64"
+cmake --preset ios-sim-arm64 -S "${ROOT_DIR}"
 echo "== Build simulator slice =="
 cmake --build --preset ios-sim-arm64
 
@@ -28,8 +31,8 @@ rm -rf "${XCFW_DIR}/CamlidarCore.xcframework"
 # Static libraries from the two slices. The Xcode generator stores them in a
 # per-platform configuration subdirectory (e.g. Release-iphoneos), so locate
 # by name instead of a fixed path.
-DEV_LIB="$(find "${BUILD_ROOT}/arm64/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
-SIM_LIB="$(find "${BUILD_ROOT}/sim-arm64/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
+DEV_LIB="$(find "${DEV_BUILD}/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
+SIM_LIB="$(find "${SIM_BUILD}/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
 test -n "${DEV_LIB}" || { echo "ERROR: device libcamlidar_core.a not found"; exit 1; }
 test -n "${SIM_LIB}" || { echo "ERROR: simulator libcamlidar_core.a not found"; exit 1; }
 
@@ -61,7 +64,7 @@ if [ "${1:-}" != "--skip-tests" ]; then
     # iOS unit-test executables must run on a simulator device; core tests
     # are pure C++ and are executed by ctest against the simulator SDK build.
     # Real on-device smoke runs happen via the app target in Xcode.
-    (cd "${BUILD_ROOT}/sim-arm64" && ctest --output-on-failure) || \
+    (cd "${SIM_BUILD}" && ctest --output-on-failure) || \
         echo "NOTE: host ctest cannot run iOS-slice binaries; run tests on macOS slice or device."
 fi
 
