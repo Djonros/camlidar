@@ -4,6 +4,7 @@ add_library(camlidar_core STATIC
     src/CheckpointStore.cpp
     src/PipelineRunner.cpp
     src/PlyWriter.cpp
+    src/ObjWriter.cpp
     src/CpuBackend.cpp
     src/LicenseTypes.cpp
     src/LicenseVerifier.cpp

@@ -96,6 +96,9 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   перед записью PLY, утилита tools/license-tool (host-only), публичный ключ
   в бинарнике (LicensePublicKey.h), fail-closed на нулевой ключ.
   Монетизация — docs/monetization.md.
+- OBJ-экспорт: ObjWriter (ASCII, v/vn секции, 1-based `f i//i`),
+  детерминированный, общий entitlement-гейт через src/ExportGate.h
+  (PlyWriter рефакторнут на тот же хелпер).
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.
