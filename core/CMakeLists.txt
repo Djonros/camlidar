@@ -5,6 +5,9 @@ add_library(camlidar_core STATIC
     src/PipelineRunner.cpp
     src/PlyWriter.cpp
     src/CpuBackend.cpp
+    src/LicenseTypes.cpp
+    src/LicenseVerifier.cpp
+    src/Entitlement.cpp
 )
 
 if(WIN32)
@@ -24,6 +27,7 @@ target_link_libraries(camlidar_core
     PUBLIC
         Eigen3::Eigen
     PRIVATE
+        ed25519
         camlidar_warnings
 )
 

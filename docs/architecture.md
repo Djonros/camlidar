@@ -88,8 +88,14 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 
 ## Верифицировано в этом инкременте / переносится
 
-- Windows: configure + build + ctest (48 тест-кейсов, 500 проверок) —
-  выполнено на этой машине.
+- Windows: configure + build + ctest (63 тест-кейса) — выполнено на этой
+  машине (Release и Debug, win-x64, MSVC /W4 /WX — зелёные).
+- Entitlement-инкремент: офлайн Ed25519-верификация лицензий
+  (third_party/ed25519, zlib, константное сравнение подписи),
+  LicenseVerifier/Entitlement, единый гейт `CoreError::LicenseRequired`
+  перед записью PLY, утилита tools/license-tool (host-only), публичный ключ
+  в бинарнике (LicensePublicKey.h), fail-closed на нулевой ключ.
+  Монетизация — docs/monetization.md.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.

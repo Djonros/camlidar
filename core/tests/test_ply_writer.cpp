@@ -2,6 +2,8 @@
 
 #include "camlidar/geometry/Mesh.h"
 #include "camlidar/export/PlyWriter.h"
+#include "camlidar/license/Entitlement.h"
+#include "camlidar/license/LicenseTypes.h"
 
 #include <cmath>
 #include <cstdio>
@@ -92,6 +94,20 @@ ParsedPly parse_ascii_ply(const std::vector<char>& raw) {
     return parsed;
 }
 
+// Exports require an active entitlement (docs/monetization.md). Tests here
+// exercise the writer itself, so they install a policy-verified license when
+// the entitlement is empty. The gate behaviour itself is covered in
+// test_license.cpp, which clears the singleton explicitly.
+void ensure_test_entitlement() {
+    auto& entitlement = camlidar::license::Entitlement::instance();
+    if (!entitlement.has_license()) {
+        camlidar::license::LicensePayload payload;
+        payload.product = camlidar::license::Product::OneTime;
+        payload.issued_unix = 100;
+        REQUIRE(entitlement.install_verified(payload, 200, nullptr).is_ok());
+    }
+}
+
 Mesh make_tetrahedron() {
     Mesh mesh;
     mesh.reserve(4, 4);
@@ -115,6 +131,7 @@ Mesh make_tetrahedron() {
 }  // namespace
 
 TEST_CASE("PLY header declares exact counts and properties") {
+    ensure_test_entitlement();
     const std::string path = ply_path();
     const Mesh mesh = make_tetrahedron();
 
@@ -134,6 +151,7 @@ TEST_CASE("PLY header declares exact counts and properties") {
 }
 
 TEST_CASE("PLY round trip at precision 9 restores identical float bits") {
+    ensure_test_entitlement();
     const std::string path = ply_path();
 
     // Values chosen to exercise sign, exponent range, and denormal-free tail.
@@ -171,6 +189,7 @@ TEST_CASE("PLY round trip at precision 9 restores identical float bits") {
 }
 
 TEST_CASE("PLY output is byte-identical across repeated writes") {
+    ensure_test_entitlement();
     const std::string path_a = ply_path() + ".a";
     const std::string path_b = ply_path() + ".b";
     const Mesh mesh = make_tetrahedron();
@@ -187,6 +206,7 @@ TEST_CASE("PLY output is byte-identical across repeated writes") {
 }
 
 TEST_CASE("PLY writer rejects empty meshes and non-finite geometry") {
+    ensure_test_entitlement();
     const std::string path = ply_path();
 
     Mesh empty;

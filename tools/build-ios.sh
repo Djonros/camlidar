@@ -30,11 +30,28 @@ rm -rf "${XCFW_DIR}/CamlidarCore.xcframework"
 
 # Static libraries from the two slices. The Xcode generator stores them in a
 # per-platform configuration subdirectory (e.g. Release-iphoneos), so locate
-# by name instead of a fixed path.
+# by name instead of a fixed path. ed25519 is a PRIVATE static dependency of
+# camlidar_core, so it is merged into each slice's archive before bundling -
+# the xcframework must stay self-contained for app linking.
 DEV_LIB="$(find "${DEV_BUILD}/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
 SIM_LIB="$(find "${SIM_BUILD}/core" -name 'libcamlidar_core.a' -type f | head -n 1)"
 test -n "${DEV_LIB}" || { echo "ERROR: device libcamlidar_core.a not found"; exit 1; }
 test -n "${SIM_LIB}" || { echo "ERROR: simulator libcamlidar_core.a not found"; exit 1; }
+
+merge_ed25519() {
+    local core_lib="$1"
+    local search_dir="$2"
+    local ed_lib
+    ed_lib="$(find "${search_dir}" -name 'libed25519.a' -type f | head -n 1)"
+    test -n "${ed_lib}" || { echo "ERROR: libed25519.a not found under ${search_dir}"; exit 1; }
+    local merged="${core_lib%.a}_merged.a"
+    libtool -static -o "${merged}" "${core_lib}" "${ed_lib}"
+    mv "${merged}" "${core_lib}"
+}
+
+echo "== Merge ed25519 into core archives =="
+merge_ed25519 "${DEV_LIB}" "${DEV_BUILD}"
+merge_ed25519 "${SIM_LIB}" "${SIM_BUILD}"
 
 # Module map exposes the core headers to Swift/C++ interop as CamlidarCoreCpp.
 MODULEMAP_DIR="$(mktemp -d)"

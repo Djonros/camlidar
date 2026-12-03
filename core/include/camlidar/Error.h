@@ -15,6 +15,8 @@ enum class CoreError : int {
     IoFailure = 4,
     CheckpointMismatch = 5,
     Cancelled = 6,
+    // Entitlement gate (docs/monetization.md): no valid export license.
+    LicenseRequired = 7,
 };
 
 struct Error {

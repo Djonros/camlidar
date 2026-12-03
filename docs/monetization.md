@@ -1,6 +1,14 @@
 # Монетизация и entitlements
 
-Статус: **решение зафиксировано, реализация — entitlement-инкремент (следующий)**.
+Статус: **реализовано в ядре (entitlement-инкремент)**: гейт
+`CoreError::LicenseRequired` перед `IExporter::write()`, офлайн Ed25519-верификация
+(third_party/ed25519), `Entitlement::install/check_export`,
+`tools/license-tool` (gen-keypair/make-payload/sign/verify), публичный ключ в
+`core/include/camlidar/license/LicensePublicKey.h`. Приватный ключ — GitHub
+secret `LICENSE_SIGNING_KEY`; до первой продакшн-подписи ключ в репо —
+заглушка из нулей (верификация fail-closed, любой экспорт лицензируется
+только через `install_verified` в тестах). StoreKit 2 / Play Billing —
+следующий платформенный инкремент.
 
 ## Продуктовая модель
 

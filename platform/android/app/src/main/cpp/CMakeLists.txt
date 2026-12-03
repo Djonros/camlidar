@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(camlidar_jni LANGUAGES CXX)
+project(camlidar_jni LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,10 @@ if(NOT EXISTS "${_eigen_extract_dir}/signature_of_eigen3_matrix_library")
         DESTINATION "${CMAKE_BINARY_DIR}/_deps")
 endif()
 
+# Vendored Ed25519 (C) for offline license verification; seed.c is excluded
+# inside that CMakeLists, so no RNG/wincrypt code enters the app.
+add_subdirectory(${CAMLIDAR_ROOT_DIR}/third_party/ed25519 ${CMAKE_BINARY_DIR}/ed25519)
+
 add_library(camlidar_jni SHARED
     CamlidarJni.cpp
     # Core sources are compiled into the JNI shared object; the JNI layer is
@@ -27,6 +31,9 @@ add_library(camlidar_jni SHARED
     ${CAMLIDAR_CORE_DIR}/src/PlyWriter.cpp
     ${CAMLIDAR_CORE_DIR}/src/CpuBackend.cpp
     ${CAMLIDAR_CORE_DIR}/src/MappedFile_posix.cpp
+    ${CAMLIDAR_CORE_DIR}/src/LicenseTypes.cpp
+    ${CAMLIDAR_CORE_DIR}/src/LicenseVerifier.cpp
+    ${CAMLIDAR_CORE_DIR}/src/Entitlement.cpp
 )
 
 target_include_directories(camlidar_jni
@@ -36,7 +43,7 @@ target_include_directories(camlidar_jni
 )
 
 find_library(log-lib log)
-target_link_libraries(camlidar_jni PRIVATE ${log-lib} android)
+target_link_libraries(camlidar_jni PRIVATE ${log-lib} android ed25519)
 
 # Hide all symbols except the explicit JNI exports.
 target_compile_options(camlidar_jni PRIVATE -fvisibility=hidden)

@@ -9,6 +9,7 @@ add_executable(camlidar_core_tests
     test_checkpoint_pipeline.cpp
     test_ply_writer.cpp
     test_cpu_backend.cpp
+    test_license.cpp
 )
 
 target_include_directories(camlidar_core_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/doctest)
@@ -16,6 +17,7 @@ target_include_directories(camlidar_core_tests PRIVATE ${CMAKE_SOURCE_DIR}/third
 target_link_libraries(camlidar_core_tests
     PRIVATE
         camlidar::core
+        ed25519
         camlidar_warnings
 )
 

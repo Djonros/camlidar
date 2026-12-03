@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(camlidar
     VERSION 0.1.0
     DESCRIPTION "Camlidar - mobile 3D scanning core"
-    LANGUAGES CXX)
+    LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,4 +22,11 @@ if(CAMLIDAR_BUILD_TESTS)
     enable_testing()
 endif()
 
+# Vendored Ed25519 (C): license signature verification (docs/monetization.md).
+add_subdirectory(third_party/ed25519)
 add_subdirectory(core)
+
+# Host-only developer tooling; device toolchains (iOS, Android) skip it.
+if(NOT CMAKE_SYSTEM_NAME MATCHES "^(iOS|Android)$")
+    add_subdirectory(tools/license-tool)
+endif()

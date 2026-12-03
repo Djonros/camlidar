@@ -7,6 +7,7 @@
 #include <string>
 
 #include "camlidar/geometry/Mesh.h"
+#include "camlidar/license/Entitlement.h"
 
 namespace camlidar {
 namespace export_ {
@@ -117,6 +118,12 @@ Result<void, Error> PlyWriter::write(const ::camlidar::geometry::Mesh& mesh, con
                                      const ExportOptions& options) {
     if (path == nullptr) {
         return make_unexpected(Error{CoreError::InvalidArgument, 0});
+    }
+    // Monetization gate (docs/monetization.md): every IExporter must check
+    // the entitlement before any filesystem access. "No license" and "bad
+    // license" return the same error by design.
+    if (const auto gate = license::Entitlement::instance().check_export(); !gate.is_ok()) {
+        return gate;
     }
     switch (format_) {
         case PlyFormat::Ascii:
