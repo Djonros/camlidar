@@ -99,6 +99,10 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 - OBJ-экспорт: ObjWriter (ASCII, v/vn секции, 1-based `f i//i`),
   детерминированный, общий entitlement-гейт через src/ExportGate.h
   (PlyWriter рефакторнут на тот же хелпер).
+- Выдача лицензий вручную по почте: tools/make-license.bat (device-код с
+  разделителями, даты YYYY-MM-DD/now/none, самоверификация);
+  license-tool issue/verify принимают hex-файл ключа; ключи и *.license
+  игнорируются gitignore. Схема — docs/monetization.md.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.

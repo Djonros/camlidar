@@ -35,3 +35,11 @@ platform/android/.idea/
 # Logs and profiling
 *.log
 profiling/
+
+# License signing keys and issued licenses never enter the repository
+# (docs/monetization.md): production key copies live next to
+# tools/make-license.bat on the signing machine only.
+license-pub.hex
+license-priv.hex
+*.license
+*.payload

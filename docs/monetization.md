@@ -3,12 +3,39 @@
 Статус: **реализовано в ядре (entitlement-инкремент)**: гейт
 `CoreError::LicenseRequired` перед `IExporter::write()`, офлайн Ed25519-верификация
 (third_party/ed25519), `Entitlement::install/check_export`,
-`tools/license-tool` (gen-keypair/make-payload/sign/verify), публичный ключ в
+`tools/license-tool` (gen-keypair/make-payload/sign/verify/issue), публичный ключ в
 `core/include/camlidar/license/LicensePublicKey.h`. Приватный ключ — GitHub
 secret `LICENSE_SIGNING_KEY`; до первой продакшн-подписи ключ в репо —
 заглушка из нулей (верификация fail-closed, любой экспорт лицензируется
-только через `install_verified` в тестах). StoreKit 2 / Play Billing —
-следующий платформенный инкремент.
+только через `install_verified` в тестах).
+
+## Выдача лицензий: вручную, по почте (решение владельца)
+
+Магазины (StoreKit 2 / Play Billing) на этом этапе **не используются**.
+Схема выдачи:
+
+1. Покупатель оплачивает лицензию и присылает device-код из приложения
+   (32 hex-символа; формат с разделителями принимается как есть).
+2. Владелец запускает `tools\make-license.bat`:
+
+   ```
+   tools\make-license.bat subscription A1B2C3D4-E5F6... 2026-12-01 2027-12-01 C:\licenses\buyer.license
+   ```
+
+   Аргументы: продукт (`onetime`|`subscription`), device-код (или `none`),
+   дата выдачи и expiry (unix | `YYYY-MM-DD` | `now` | `none`). Батник
+   находит `license-tool.exe` (build\win-x64), берёт ключи
+   `license-pub.hex` / `license-priv.hex` рядом с собой (вне репо,
+   игнорируются gitignore), подписывает и **самоверифицирует** лицензию.
+3. Файл `.license` (106 байт) отправляется покупателю по почте.
+4. Приложение импортирует файл; платформенный слой вызывает
+   `Entitlement::install()`; экспорт разблокирован. Проверка полностью
+   офлайн, сеть не нужна.
+
+Одна лицензия = одно устройство (device-bound); «перенос» на новое
+устройство = выдача новой лицензии владельцем. Следующий платформенный
+инкремент: экран device-кода + импорт `.license` (iOS: открытие файла из
+Почты/Файлов, Android: intent VIEW + SAF).
 
 ## Продуктовая модель
 
@@ -31,15 +58,14 @@ secret `LICENSE_SIGNING_KEY`; до первой продакшн-подписи 
   полностью offline — сеть при экспорте не нужна.
 - **Ключи**:
   - публичный ключ — файл в репо, компилируется в бинарник
-    (`core/include/camlidar/license/LicensePublicKey.h`, инкремент
-    entitlement);
+    (`core/include/camlidar/license/LicensePublicKey.h`);
   - приватный ключ — генерируется локально, **никогда не попадает в репо**
-    и в историю; хранится в GitHub repo secrets как
-    `LICENSE_SIGNING_KEY`; утилита подписания — `tools/sign-license.ps1`
-    (или .sh) в том же инкременте.
-- **Покупки**: StoreKit 2 (iOS) / Google Play Billing (Android) обрабатываются
-  платформенным слоем; ядро только верифицирует подписанную лицензию и не
-  знает о магазинах.
+    и в историю; хранится на машине подписания рядом с
+    `tools/make-license.bat` (`license-priv.hex`, игнорируется gitignore)
+    и в GitHub repo secrets как `LICENSE_SIGNING_KEY`.
+- **Покупки**: StoreKit 2 / Google Play Billing не используются; выдача —
+  вручную по почте (см. выше). Ядро только верифицирует подписанную
+  лицензию и не знает о каналах доставки.
 - **Верификация подписи** — constant-time сравнение; при провале — та же
   ошибка `LicenseRequired`, без различения «нет лицензии» / «подделана» в
   сообщении пользователю.
