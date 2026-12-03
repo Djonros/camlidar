@@ -105,7 +105,8 @@ bool read_hex_file(const char* path, std::uint8_t* out, std::size_t out_size) {
     }
     std::size_t written = 0;
     bool high = true;
-    for (const char c : raw) {
+    for (const std::uint8_t byte : raw) {
+        const char c = static_cast<char>(byte);
         const int v = hex_nibble(c);
         if (v >= 0) {
             if (written >= out_size) {
