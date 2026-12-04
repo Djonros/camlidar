@@ -53,6 +53,10 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         # CamlidarLicense.mm includes camlidar core headers directly
         # (Entitlement/LicenseTypes); the xcframework Headers dir covers it.
+        # The core is C++20 (Result.h uses std::variant); the default
+        # ObjC++ standard would fail those headers.
+        CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+        CLANG_CXX_LIBRARY: "libc++"
         OTHER_LDFLAGS: "$(inherited) -lc++"
         HEADER_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/../../build/ios/xcframework/CamlidarCore.xcframework/Headers"
 

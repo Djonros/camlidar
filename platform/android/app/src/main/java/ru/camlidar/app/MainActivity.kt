@@ -34,10 +34,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: android.content.Intent?) {
+    override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent?.let { handleOpenIntent(it.data) }
+        handleOpenIntent(intent.data)
     }
 
     private fun handleOpenIntent(data: Uri?) {
