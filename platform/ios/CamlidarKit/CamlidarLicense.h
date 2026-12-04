@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 
-#import "camlidar/license/LicenseTypes.h"
+// Deliberately no camlidar C++ headers here: this header is exposed to
+// Swift through the framework umbrella, and pure ObjC types keep the
+// module build free of C++ standard library includes. All core types
+// (LicenseTypes, Entitlement) are confined to CamlidarLicense.mm.
 
 NS_ASSUME_NONNULL_BEGIN
 
