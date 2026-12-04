@@ -103,6 +103,12 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   разделителями, даты YYYY-MM-DD/now/none, самоверификация);
   license-tool issue/verify принимают hex-файл ключа; ключи и *.license
   игнорируются gitignore. Схема — docs/monetization.md.
+- Лицензия в приложениях: JNI-мост (licenseInstall/checkExport/info/clear),
+  DeviceCode (SecureRandom + prefs, формат 4x8 hex), LicenseState
+  (импорт + кэш + реверификация при старте), SAF-пикер и VIEW-intent на
+  Android; ObjC++-шим CamlidarLicense (SecRandomCopyBytes + Keychain) и
+  fileImporter на iOS. UI: секция License с копируемым device-кодом.
+  JVM-тесты DeviceCode (формат/парсинг) — testDebugUnitTest.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.
