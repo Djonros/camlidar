@@ -39,7 +39,7 @@ public final class LicenseManager: ObservableObject {
     }
 
     /// 0 when export would currently be allowed.
-    public var checkExport: Int {
+    public var checkExport: Int32 {
         return CamlidarLicense.checkExport()
     }
 

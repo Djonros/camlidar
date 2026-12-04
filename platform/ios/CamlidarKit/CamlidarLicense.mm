@@ -83,7 +83,6 @@
         device[i] = static_cast<std::uint8_t>(deviceBytes[i].unsignedIntValue);
     }
 
-    camlidar::license::License license;
     const std::uint8_t *raw = static_cast<const std::uint8_t *>(data.bytes);
     auto parsed = camlidar::license::parse_license(raw, data.length);
     if (!parsed.is_ok()) {
