@@ -67,9 +67,9 @@ struct ContentView: View {
 /// Swift-side snapshot of the static core status values.
 @MainActor
 final class StatusModel: ObservableObject {
-    @Published let version: String
-    @Published let backendName: String
-    @Published let memoryBudgetMB: Int
+    @Published var version: String
+    @Published var backendName: String
+    @Published var memoryBudgetMB: Int
 
     init() {
         let bridge = CamlidarCore()
