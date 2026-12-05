@@ -99,6 +99,11 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 - OBJ-экспорт: ObjWriter (ASCII, v/vn секции, 1-based `f i//i`),
   детерминированный, общий entitlement-гейт через src/ExportGate.h
   (PlyWriter рефакторнут на тот же хелпер).
+- STL-экспорт: StlWriter (binary 80+4+50n little-endian float32,
+  заголовок не начинается с "solid"; ASCII-вариант), facet normal —
+  единичное кросс-произведение рёбер в float64 → float32, вырожденные
+  грани — нулевая нормаль, attribute byte count = 0, валидация индексов
+  до записи, общий entitlement-гейт.
 - Выдача лицензий вручную по почте: tools/make-license.bat (device-код с
   разделителями, даты YYYY-MM-DD/now/none, самоверификация);
   license-tool issue/verify принимают hex-файл ключа; ключи и *.license

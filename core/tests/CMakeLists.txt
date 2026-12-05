@@ -9,6 +9,7 @@ add_executable(camlidar_core_tests
     test_checkpoint_pipeline.cpp
     test_ply_writer.cpp
     test_obj_writer.cpp
+    test_stl_writer.cpp
     test_cpu_backend.cpp
     test_license.cpp
     test_capture_source.cpp
