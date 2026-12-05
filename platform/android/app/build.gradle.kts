@@ -1,8 +1,37 @@
+import java.util.Base64
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// Release signing reads everything from the environment so no secret enters
+// the repository (docs/release-android.md). When CAMLIDAR_KEYSTORE_B64 is
+// set (CI), the base64 keystore is materialized into build/ and used; when
+// CAMLIDAR_KEYSTORE_PATH is set (local builds), the existing file is used.
+// Without any keystore variables the release build falls back to the debug
+// key: installable for testing, clearly not for distribution.
+val keystoreB64: String? = System.getenv("CAMLIDAR_KEYSTORE_B64")
+val keystorePath: String? = System.getenv("CAMLIDAR_KEYSTORE_PATH")
+val keystorePassword: String? = System.getenv("CAMLIDAR_KEYSTORE_PASSWORD")
+val keyAlias: String? = System.getenv("CAMLIDAR_KEY_ALIAS")
+val keyPassword: String? = System.getenv("CAMLIDAR_KEY_PASSWORD")
+
+val releaseKeystoreFile: File? = when {
+    !keystoreB64.isNullOrEmpty() -> {
+        val decoded = Base64.getDecoder().decode(keystoreB64)
+        val out = File(layout.buildDirectory.get().asFile, "release-keystore.jks")
+        out.parentFile.mkdirs()
+        out.writeBytes(decoded)
+        out
+    }
+    !keystorePath.isNullOrEmpty() -> File(keystorePath)
+    else -> null
+}
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    !keystorePassword.isNullOrEmpty() && !keyAlias.isNullOrEmpty()
 
 android {
     namespace = "ru.camlidar.app"
@@ -39,10 +68,28 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = keystorePassword
+                keyAlias = keyAlias
+                keyPassword = keyPassword ?: keystorePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                // Local convenience fallback: signed with the debug key so
+                // the APK installs, but it must never ship.
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
