@@ -21,7 +21,6 @@ namespace {
 constexpr std::size_t kBinaryHeaderBytes = 80;
 constexpr std::size_t kBinaryCountBytes = 4;
 constexpr std::size_t kTriangleBytes = 50;  // 12 floats + uint16 attribute
-constexpr std::size_t kFloatBytes = 4;
 
 // Deterministic float32 encoder: memcpy of the float bits, little-endian by
 // explicit byte order (host endianness never leaks into the file).
