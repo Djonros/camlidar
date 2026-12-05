@@ -9,6 +9,7 @@ add_library(camlidar_core STATIC
     src/LicenseTypes.cpp
     src/LicenseVerifier.cpp
     src/Entitlement.cpp
+    src/SyntheticFrameSource.cpp
 )
 
 if(WIN32)

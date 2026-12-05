@@ -109,6 +109,13 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   Android; ObjC++-шим CamlidarLicense (SecRandomCopyBytes + Keychain) и
   fileImporter на iOS. UI: секция License с копируемым device-кодом.
   JVM-тесты DeviceCode (формат/парсинг) — testDebugUnitTest.
+- Capture-контракты: capture/IFrameSource (DepthFrame non-owning view,
+  Next/Latest, borrow-семантика «валиден до следующего next_frame»),
+  SyntheticFrameSource (детерминированный паттерн, конечный поток) и
+  FrameCodec (CDF1: заголовок 32B + float32 LE пиксели — каноническая
+  байтовая проекция кадра для pipeline-стыка). Платформенные источники
+  (ARKit sceneDepth / ARCore Depth API) реализуют IFrameSource в своих
+  инкрементах; ядро SDK не линкует.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.
