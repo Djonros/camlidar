@@ -30,6 +30,7 @@ add_library(camlidar_jni SHARED
     ${CAMLIDAR_CORE_DIR}/src/PipelineRunner.cpp
     ${CAMLIDAR_CORE_DIR}/src/PlyWriter.cpp
     ${CAMLIDAR_CORE_DIR}/src/ObjWriter.cpp
+    ${CAMLIDAR_CORE_DIR}/src/StlWriter.cpp
     ${CAMLIDAR_CORE_DIR}/src/CpuBackend.cpp
     ${CAMLIDAR_CORE_DIR}/src/MappedFile_posix.cpp
     ${CAMLIDAR_CORE_DIR}/src/LicenseTypes.cpp
