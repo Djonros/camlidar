@@ -59,11 +59,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          ASSET="camlidar-$TAG-arm64.apk"
+          cp platform/android/app/build/outputs/apk/release/app-release.apk "$ASSET"
           gh release create "$TAG" \
             --title "Camlidar $TAG" \
             --notes "Android direct-distribution APK (arm64-v8a, Android 10+).
 
-          Install: download camlidar-$TAG-arm64.apk and allow installs from
+          Install: download $ASSET and allow installs from
           this source when prompted. First launch shows your device code for
           the license email (docs/monetization.md)." \
-            "platform/android/app/build/outputs/apk/release/app-release.apk#camlidar-$TAG-arm64.apk"
+            "$ASSET"
