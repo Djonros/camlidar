@@ -1,23 +1,24 @@
 #pragma once
 
-// Fusion pipeline stage (docs/architecture.md): consumes a CDF1 frame
+// Fusion pipeline stage (docs/architecture.md): consumes a CDF2 frame
 // stream (capture/FrameCodec) through the chunked pipeline contract
-// (pipeline/IPipelineStage), unprojects each frame to a world-space point
-// cloud (capture/DepthUnprojector) and merges points into a Mesh as
-// surfels: one vertex per accepted point, normal from the sensor ray,
-// one degenerate triangle per point so existing exporters work unchanged.
+// (pipeline/IPipelineStage), unprojects each frame to a world-space
+// surfel cloud (capture/DepthUnprojector: points + screen-space normals)
+// and triangulates each frame's grid (capture/ScreenSpaceMesher).
 //
 // Chunking: frames may straddle chunk boundaries; the stage buffers partial
 // bytes and only decodes complete frames. The canonical byte stream is
 // therefore "concatenation of encode_frame_bytes() outputs" - the same
 // bytes whether or not chunk borders align with frame borders.
 //
-// Pause/resume: on_pause/on_resume persist the partial-frame buffer and
-// counters with a format marker and bounds checks; mismatched state
-// returns CheckpointMismatch (PipelineRunner contract).
+// Pause/resume: on_pause/on_resume persist the whole accumulated cloud
+// (points + normals + triangles) plus the splitter state with a format
+// marker, version and bounds checks; mismatched state returns
+// CheckpointMismatch. Resume in a fresh process reproduces the
+// uninterrupted result bit-for-bit.
 //
-// Determinism: points are appended in stream order; identical frame
-// streams yield bit-identical meshes on every platform.
+// Determinism: points, normals and triangles are appended in stream order;
+// identical frame streams yield bit-identical meshes on every platform.
 
 #include <cstdint>
 #include <vector>
@@ -35,6 +36,9 @@ struct FusionOptions {
     // Depth validity window in meters (pixel filter before unprojection).
     float min_depth = 0.0f;
     float max_depth = 0.0f;
+    // Depth discontinuity guard (meters); see UnprojectOptions. Pixels on a
+    // step this large lose their normal and their triangles.
+    float max_depth_step = 0.0f;
     // Drop frames whose header timestamp is older than the accepted one
     // (monotonic stream guard; 0 disables).
     std::uint64_t require_min_timestamp_ns = 0;
@@ -59,11 +63,18 @@ public:
 
     // Accumulated cloud; grows monotonically in stream order.
     [[nodiscard]] const std::vector<double>& points() const noexcept { return points_; }
+    [[nodiscard]] const std::vector<double>& normals() const noexcept { return normals_; }
+    // Triangle vertex indices (flat, 3 per face, across all fused frames).
+    [[nodiscard]] const std::vector<std::uint32_t>& triangles() const noexcept {
+        return triangles_;
+    }
     [[nodiscard]] std::size_t point_count() const noexcept { return points_.size() / 3; }
+    [[nodiscard]] std::size_t triangle_count() const noexcept {
+        return triangles_.size() / 3;
+    }
     [[nodiscard]] std::uint32_t frames_fused() const noexcept { return frames_fused_; }
 
-    // Builds a surfel Mesh from the accumulated cloud (fresh allocation on
-    // every call; the stage keeps ownership of nothing it lends).
+    // Builds the fused Mesh (fresh allocation on every call).
     [[nodiscard]] geometry::Mesh build_mesh() const;
 
 private:
@@ -79,6 +90,8 @@ private:
 
     // Fusion state.
     std::vector<double> points_;
+    std::vector<double> normals_;
+    std::vector<std::uint32_t> triangles_;
     std::uint32_t frames_fused_ = 0;
     std::uint64_t last_timestamp_ns_ = 0;
 };

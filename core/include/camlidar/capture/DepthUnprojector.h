@@ -23,18 +23,24 @@ namespace camlidar {
 namespace capture {
 
 struct UnprojectOptions {
-    // Pixels outside [min_depth, max_depth] are skipped (sensor noise and
-    // sky/hole pixels). Both are meters; 0 disables the bound.
+    // Depth validity window in meters (pixels outside are skipped).
     float min_depth = 0.0f;
     float max_depth = 0.0f;
+    // Pixels whose depth differs from any 4-neighbour by more than this
+    // (meters) get no normal and no triangles: depth discontinuity guard.
+    // 0 disables the check (tests with synthetic planes stay intact).
+    float max_depth_step = 0.0f;
 };
 
 struct UnprojectedFrame {
     // xyz triples, world space, meters, float64. size == point_count() * 3.
     std::vector<double> points;
-    // Mirror of the accepted pixel indices (row-major), for consumers that
-    // need provenance (meshing, per-point frames).
+    // Unit normals in world space, xyz per point (same order as points).
+    std::vector<double> normals;
+    // Row-major pixel index of each point (provenance for meshing).
     std::vector<std::uint32_t> pixel_indices;
+    // Screen-space grid position of each point, packed as (y << 32) | x.
+    std::vector<std::uint64_t> pixel_xy;
 
     [[nodiscard]] std::size_t point_count() const noexcept { return points.size() / 3; }
 };

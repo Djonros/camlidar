@@ -236,9 +236,11 @@ TEST_CASE("fusion rejects non-CDF bytes") {
     CHECK(run.error().code == CoreError::InvalidArgument);
 }
 
-TEST_CASE("build_mesh yields one surfel per point") {
+TEST_CASE("build_mesh yields vertices for every point and screen triangles") {
     const std::vector<std::uint8_t> stream = make_stream(2);
-    FusionStage stage(FusionOptions{});
+    FusionOptions options;
+    options.max_depth_step = 10.0f;  // enable normals so quads survive gating
+    FusionStage stage(options);
     PipelineRunner runner(stage);
     PipelineRunConfig config;
     config.chunk_size_bytes = stream.size();
@@ -248,5 +250,6 @@ TEST_CASE("build_mesh yields one surfel per point") {
 
     const camlidar::geometry::Mesh mesh = stage.build_mesh();
     CHECK(mesh.vertex_count() == stage.point_count());
-    CHECK(mesh.triangle_count() == stage.point_count());
+    CHECK(mesh.triangle_count() == stage.triangle_count());
+    CHECK(stage.triangle_count() > 0);
 }

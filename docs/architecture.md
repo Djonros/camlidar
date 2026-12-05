@@ -118,11 +118,17 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   реализуют IFrameSource в своих инкрементах; ядро SDK не линкует.
 - Fusion-инкремент: DepthUnprojector (pinhole unproject, float64,
   детерминизм бит-в-бит), FusionStage (IPipelineStage над CDF2-потоком:
-  кадры через границы чанков буферизуются, checkpoint state FST1 с
-  маркером/версией/границами, surfel-mesh — вершина+вырожденный треугольник
-  на точку). Гарантии проверены тестами: split-чанки == aligned-чанки
-  бит-в-бит, pause/resume == uninterrupted бит-в-бит. Нормали сурфелей и
-  триангуляция — meshing-инкремент.
+  кадры через границы чанков буферизуются, checkpoint state FST**2** с
+  полным облаком points+normals+triangles и bounds-проверками).
+  Meshing-инкремент: нормали сурфелей — кросс-произведение лучей соседних
+  пикселей (camera-space, повёрнутые pose, единичные), ScreenSpaceMesher —
+  2 треугольника на полный 2×2-квад (одна диагональ, winding к сенсору),
+  гейт по нулевой нормали (разрывы depth через max_depth_step отфильтровы-
+  ваются ещё в unproject), MemoryBudget-резерв на пиксельную карту
+  (только при сконфигурированном бюджете). Гарантии тестами: split ==
+  aligned бит-в-бит, pause/resume == uninterrupted бит-в-бит (включая
+  нормали и треугольники). TSDF-сшивка между кадрами — следующий
+  meshing-этап.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.

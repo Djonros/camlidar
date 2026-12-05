@@ -4,22 +4,29 @@
 #include <cstring>
 
 #include "camlidar/capture/FrameCodec.h"
+#include "camlidar/capture/ScreenSpaceMesher.h"
 #include "camlidar/geometry/GeometryTypes.h"
+#include "camlidar/memory/MemoryBudget.h"
 
 namespace camlidar {
 namespace capture {
 
 namespace {
 // On-disk stage state layout (after the runner block):
-//   [0..3]   marker "FST1"
-//   [4..7]   format version (1)
+//   [0..3]   marker "FST2"
+//   [4..7]   format version (2)
 //   [8..11]  frames_fused
 //   [12..19] last_timestamp_ns
 //   [20..27] pending byte count
-//   [28..]   pending bytes (partial frame prefix)
-constexpr std::array<std::uint8_t, 4> kStateMarker = {'F', 'S', 'T', '1'};
-constexpr std::uint32_t kStateVersion = 1;
-constexpr std::size_t kMaxPendingBytes = 64u * 1024u * 1024u;  // sanity bound
+//   [28..35] point count
+//   [36..43] triangle index count (flat, multiple of 3)
+//   [44..]   pending bytes, points (f64 xyz), normals (f64 xyz), triangle
+//            indices (u32)
+constexpr std::array<std::uint8_t, 4> kStateMarker = {'F', 'S', 'T', '2'};
+constexpr std::uint32_t kStateVersion = 2;
+constexpr std::size_t kMaxPendingBytes = 64u * 1024u * 1024u;    // sanity bound
+constexpr std::size_t kMaxCloudPoints = 64u * 1024u * 1024u;     // sanity bound
+constexpr std::size_t kMaxTriangleIndices = 192u * 1024u * 1024u;
 }  // namespace
 
 FusionStage::FusionStage(FusionOptions options) noexcept : options_(options) {}
@@ -80,7 +87,7 @@ Result<void, Error> FusionStage::consume_bytes(const std::byte* data, std::size_
             return {};  // frame still incomplete
         }
 
-        // Full frame in pending_: decode pixels and fuse.
+        // Full frame in pending_: decode pixels, unproject, triangulate.
         auto header =
             peek_frame_header(pending_.data(), pending_.size());
         if (!header) {
@@ -97,13 +104,25 @@ Result<void, Error> FusionStage::consume_bytes(const std::byte* data, std::size_
         UnprojectOptions unproject_options;
         unproject_options.min_depth = options_.min_depth;
         unproject_options.max_depth = options_.max_depth;
+        unproject_options.max_depth_step = options_.max_depth_step;
         auto cloud = DepthUnprojector::unproject(depth.data(), pixels, header.value(),
                                                  unproject_options);
         if (!cloud) {
             return make_unexpected(cloud.error());
         }
+
+        const std::uint32_t base = static_cast<std::uint32_t>(point_count());
+        std::vector<std::uint32_t> frame_triangles;
+        auto tri = ScreenSpaceMesher::append_triangles(cloud.value(), base, frame_triangles);
+        if (!tri) {
+            return make_unexpected(tri.error());
+        }
+
         points_.insert(points_.end(), cloud.value().points.begin(),
                        cloud.value().points.end());
+        normals_.insert(normals_.end(), cloud.value().normals.begin(),
+                        cloud.value().normals.end());
+        triangles_.insert(triangles_.end(), frame_triangles.begin(), frame_triangles.end());
         ++frames_fused_;
         last_timestamp_ns_ = header.value().timestamp_ns;
 
@@ -114,19 +133,36 @@ Result<void, Error> FusionStage::consume_bytes(const std::byte* data, std::size_
 }
 
 Result<void, Error> FusionStage::on_pause(pipeline::CheckpointWriter& writer) {
-    const std::uint32_t pending_count = static_cast<std::uint32_t>(pending_.size());
-    auto w1 = writer.write_bytes(kStateMarker.data(), kStateMarker.size());
-    auto w2 = writer.write_pod(kStateVersion);
-    auto w3 = writer.write_pod(frames_fused_);
-    auto w4 = writer.write_pod(last_timestamp_ns_);
-    auto w5 = writer.write_pod(pending_count);
+    const std::uint64_t pending_count = static_cast<std::uint64_t>(pending_.size());
+    const std::uint64_t points_written = static_cast<std::uint64_t>(point_count());
+    const std::uint64_t tri_count = static_cast<std::uint64_t>(triangles_.size());
+    auto w0 = writer.write_bytes(kStateMarker.data(), kStateMarker.size());
+    auto w1 = writer.write_pod(kStateVersion);
+    auto w2 = writer.write_pod(frames_fused_);
+    auto w3 = writer.write_pod(last_timestamp_ns_);
+    auto w4 = writer.write_pod(pending_count);
+    auto w5 = writer.write_pod(points_written);
+    auto w6 = writer.write_pod(tri_count);
+    if (!w0) return w0;
     if (!w1) return w1;
     if (!w2) return w2;
     if (!w3) return w3;
     if (!w4) return w4;
     if (!w5) return w5;
+    if (!w6) return w6;
     if (pending_count != 0) {
-        return writer.write_bytes(pending_.data(), pending_.size());
+        auto w7 = writer.write_bytes(pending_.data(), pending_.size());
+        if (!w7) return w7;
+    }
+    if (points_written != 0) {
+        auto w8 = writer.write_bytes(points_.data(), points_.size() * sizeof(double));
+        auto w9 = writer.write_bytes(normals_.data(), normals_.size() * sizeof(double));
+        if (!w8) return w8;
+        if (!w9) return w9;
+    }
+    if (tri_count != 0) {
+        return writer.write_bytes(triangles_.data(),
+                                  triangles_.size() * sizeof(std::uint32_t));
     }
     return {};
 }
@@ -136,37 +172,64 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
     std::uint32_t version = 0;
     std::uint32_t frames = 0;
     std::uint64_t last_ts = 0;
-    std::uint32_t pending_count = 0;
+    std::uint64_t pending_count = 0;
+    std::uint64_t point_count = 0;
+    std::uint64_t tri_count = 0;
 
     auto r1 = reader.read_bytes(marker.data(), marker.size());
     auto r2 = reader.read_pod(version);
     auto r3 = reader.read_pod(frames);
     auto r4 = reader.read_pod(last_ts);
     auto r5 = reader.read_pod(pending_count);
+    auto r6 = reader.read_pod(point_count);
+    auto r7 = reader.read_pod(tri_count);
     if (!r1) return r1;
     if (!r2) return r2;
     if (!r3) return r3;
     if (!r4) return r4;
     if (!r5) return r5;
+    if (!r6) return r6;
+    if (!r7) return r7;
     if (std::memcmp(marker.data(), kStateMarker.data(), marker.size()) != 0) {
         return make_unexpected(Error{CoreError::CheckpointMismatch, 20});
     }
     if (version != kStateVersion) {
         return make_unexpected(Error{CoreError::CheckpointMismatch, 21});
     }
-    if (pending_count > kMaxPendingBytes) {
+    if (pending_count > kMaxPendingBytes || point_count > kMaxCloudPoints ||
+        tri_count > kMaxTriangleIndices || tri_count % 3 != 0) {
         return make_unexpected(Error{CoreError::CheckpointMismatch, 22});
     }
 
-    std::vector<std::uint8_t> pending(pending_count);
+    std::vector<std::uint8_t> pending(static_cast<std::size_t>(pending_count));
     if (pending_count != 0) {
-        auto r6 = reader.read_bytes(pending.data(), pending.size());
-        if (!r6) {
-            return r6;
+        auto r8 = reader.read_bytes(pending.data(), pending.size());
+        if (!r8) return r8;
+    }
+    std::vector<double> points(static_cast<std::size_t>(point_count) * 3);
+    std::vector<double> normals(static_cast<std::size_t>(point_count) * 3);
+    if (point_count != 0) {
+        auto r9 = reader.read_bytes(points.data(), points.size() * sizeof(double));
+        auto r10 = reader.read_bytes(normals.data(), normals.size() * sizeof(double));
+        if (!r9) return r9;
+        if (!r10) return r10;
+    }
+    std::vector<std::uint32_t> triangles(static_cast<std::size_t>(tri_count));
+    if (tri_count != 0) {
+        auto r11 = reader.read_bytes(triangles.data(), triangles.size() * sizeof(std::uint32_t));
+        if (!r11) return r11;
+        // Index bounds: every index must reference a restored point.
+        for (const std::uint32_t idx : triangles) {
+            if (static_cast<std::size_t>(idx) >= point_count) {
+                return make_unexpected(Error{CoreError::CheckpointMismatch, 25});
+            }
         }
     }
 
     pending_ = std::move(pending);
+    points_ = std::move(points);
+    normals_ = std::move(normals);
+    triangles_ = std::move(triangles);
     frames_fused_ = frames;
     last_timestamp_ns_ = last_ts;
     current_frame_size_ = 0;
@@ -185,22 +248,20 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
 
 geometry::Mesh FusionStage::build_mesh() const {
     geometry::Mesh mesh;
-    const std::size_t count = points_.size() / 3;
-    mesh.reserve(count, count);
+    const std::size_t count = point_count();
+    mesh.reserve(count, triangles_.size() / 3);
     for (std::size_t i = 0; i < count; ++i) {
         geometry::MeshVertex v;
         v.position = Eigen::Vector3f(static_cast<float>(points_[i * 3 + 0]),
                                      static_cast<float>(points_[i * 3 + 1]),
                                      static_cast<float>(points_[i * 3 + 2]));
-        // Normal along the camera ray is unknown post-unprojection; surfel
-        // normals land with the meshing increment. Zero normals are valid
-        // PLY/OBJ content.
-        v.normal = Eigen::Vector3f::Zero();
+        v.normal = Eigen::Vector3f(static_cast<float>(normals_[i * 3 + 0]),
+                                   static_cast<float>(normals_[i * 3 + 1]),
+                                   static_cast<float>(normals_[i * 3 + 2]));
         mesh.add_vertex(v);
-        // Degenerate triangle keeps face counts aligned with vertex counts
-        // for existing exporters.
-        const geometry::Mesh::Index idx = static_cast<geometry::Mesh::Index>(i);
-        mesh.add_triangle(idx, idx, idx);
+    }
+    for (std::size_t t = 0; t < triangles_.size(); t += 3) {
+        mesh.add_triangle(triangles_[t + 0], triangles_[t + 1], triangles_[t + 2]);
     }
     return mesh;
 }

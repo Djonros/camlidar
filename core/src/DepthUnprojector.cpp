@@ -5,6 +5,33 @@
 namespace camlidar {
 namespace capture {
 
+namespace {
+
+// True when the pixel depth differs from any accepted 4-neighbour by more
+// than max_depth_step (discontinuity). Neighbours outside the image count
+// as continuous; non-finite neighbours mark the pixel discontinuous.
+bool near_discontinuity(const float* depth, std::uint32_t width, std::uint32_t height,
+                        std::uint32_t x, std::uint32_t y, float max_step) {
+    const float d = depth[static_cast<std::size_t>(y) * width + x];
+    const float neighbours[4] = {
+        x > 0 ? depth[static_cast<std::size_t>(y) * width + (x - 1)] : d,
+        x + 1 < width ? depth[static_cast<std::size_t>(y) * width + (x + 1)] : d,
+        y > 0 ? depth[static_cast<std::size_t>(y - 1) * width + x] : d,
+        y + 1 < height ? depth[static_cast<std::size_t>(y + 1) * width + x] : d,
+    };
+    for (const float n : neighbours) {
+        if (!std::isfinite(n)) {
+            return true;
+        }
+        if (std::fabs(n - d) > max_step) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
     const float* depth_meters, std::size_t size_pixels,
     const geometry::DepthFrameHeader& header, const UnprojectOptions& options) noexcept {
@@ -19,10 +46,24 @@ Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
     }
 
     const Eigen::Matrix4d world_from_camera = header.camera_pose.matrix();
+    const Eigen::Matrix3d rotation = world_from_camera.block<3, 3>(0, 0);
+
+    // Camera-space neighbour offsets for the two triangle axes, in world
+    // space; normals come from their cross product.
+    auto camera_point = [&](std::uint32_t x, std::uint32_t y, float d) {
+        const double df = static_cast<double>(d);
+        return Eigen::Vector3d((static_cast<double>(x) - header.intrinsics.cx) * df /
+                                   header.intrinsics.fx,
+                               (static_cast<double>(y) - header.intrinsics.cy) * df /
+                                   header.intrinsics.fy,
+                               df);
+    };
 
     UnprojectedFrame out;
     out.points.reserve(expected * 3);
+    out.normals.reserve(expected * 3);
     out.pixel_indices.reserve(expected);
+    out.pixel_xy.reserve(expected);
 
     for (std::uint32_t y = 0; y < header.height; ++y) {
         for (std::uint32_t x = 0; x < header.width; ++x) {
@@ -37,27 +78,49 @@ Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
             if (options.max_depth > 0.0f && d > options.max_depth) {
                 continue;
             }
+            if (options.max_depth_step > 0.0f &&
+                near_discontinuity(depth_meters, header.width, header.height, x, y,
+                                   options.max_depth_step)) {
+                continue;
+            }
 
-            const double df = static_cast<double>(d);
-            const double px = (static_cast<double>(x) - header.intrinsics.cx) * df /
-                              header.intrinsics.fx;
-            const double py = (static_cast<double>(y) - header.intrinsics.cy) * df /
-                              header.intrinsics.fy;
-            const double pz = df;
+            const Eigen::Vector3d camera = camera_point(x, y, d);
+            // Homogeneous transform: [R|t] * [camera; 1] == R * camera + t.
+            const Eigen::Vector3d world =
+                world_from_camera.block<3, 3>(0, 0) * camera +
+                world_from_camera.block<3, 1>(0, 3);
 
-            // world = R * camera + t, via the pose matrix (column-major
-            // Eigen; [i] indexing stays explicit for determinism).
-            const double wx = world_from_camera(0, 0) * px + world_from_camera(0, 1) * py +
-                              world_from_camera(0, 2) * pz + world_from_camera(0, 3);
-            const double wy = world_from_camera(1, 0) * px + world_from_camera(1, 1) * py +
-                              world_from_camera(1, 2) * pz + world_from_camera(1, 3);
-            const double wz = world_from_camera(2, 0) * px + world_from_camera(2, 1) * py +
-                              world_from_camera(2, 2) * pz + world_from_camera(2, 3);
+            // Normal: cross product of the neighbouring pixel rays, in
+            // camera space first, then rotated into world space (rotation
+            // only - normals are directions). Border pixels and pixels next
+            // to filtered neighbours keep a zero normal (no triangles are
+            // built across them either way).
+            Eigen::Vector3d world_normal = Eigen::Vector3d::Zero();
+            const bool has_left = x > 0;
+            const bool has_up = y > 0;
+            if (has_left && has_up) {
+                const float dl = depth_meters[i - 1];
+                const float du = depth_meters[i - header.width];
+                if (std::isfinite(dl) && std::isfinite(du)) {
+                    const Eigen::Vector3d cam_left = camera_point(x - 1, y, dl);
+                    const Eigen::Vector3d cam_up = camera_point(x, y - 1, du);
+                    Eigen::Vector3d n = (cam_left - camera).cross(cam_up - camera);
+                    const double len = n.norm();
+                    if (len > 1e-12) {
+                        n /= len;
+                        world_normal = rotation * n;
+                    }
+                }
+            }
 
-            out.points.push_back(wx);
-            out.points.push_back(wy);
-            out.points.push_back(wz);
+            out.points.push_back(world.x());
+            out.points.push_back(world.y());
+            out.points.push_back(world.z());
+            out.normals.push_back(world_normal.x());
+            out.normals.push_back(world_normal.y());
+            out.normals.push_back(world_normal.z());
             out.pixel_indices.push_back(static_cast<std::uint32_t>(i));
+            out.pixel_xy.push_back((static_cast<std::uint64_t>(y) << 32) | x);
         }
     }
     return out;
