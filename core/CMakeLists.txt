@@ -10,6 +10,8 @@ add_library(camlidar_core STATIC
     src/LicenseVerifier.cpp
     src/Entitlement.cpp
     src/SyntheticFrameSource.cpp
+    src/DepthUnprojector.cpp
+    src/FusionStage.cpp
 )
 
 if(WIN32)

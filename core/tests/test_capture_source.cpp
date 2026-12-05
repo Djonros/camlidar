@@ -103,10 +103,11 @@ TEST_CASE("frame codec round-trips header and pixels") {
     REQUIRE(encoded.is_ok());
     CHECK(encoded.value().size() ==
           camlidar::capture::kFrameHeaderBytes + 48 * sizeof(float));
+    CHECK(camlidar::capture::kFrameHeaderBytes == 128);
     CHECK(encoded.value()[0] == 'C');
     CHECK(encoded.value()[1] == 'D');
     CHECK(encoded.value()[2] == 'F');
-    CHECK(encoded.value()[3] == '1');
+    CHECK(encoded.value()[3] == '2');
 
     auto header = camlidar::capture::peek_frame_header(encoded.value().data(),
                                                        encoded.value().size());
@@ -114,6 +115,11 @@ TEST_CASE("frame codec round-trips header and pixels") {
     CHECK(header.value().width == 8);
     CHECK(header.value().height == 6);
     CHECK(header.value().source == DepthSource::LidarSceneDepth);
+    // Intrinsics and pose travel with the frame (self-contained stream).
+    CHECK(header.value().intrinsics.fx == source.intrinsics().fx);
+    CHECK(header.value().intrinsics.cx == source.intrinsics().cx);
+    CHECK(header.value().camera_pose.rotation.matrix().isIdentity(1e-12));
+    CHECK(header.value().camera_pose.translation.isZero());
 
     // Pixels follow the header as float32 LE.
     const float* pixels = frame.value().depth_meters;

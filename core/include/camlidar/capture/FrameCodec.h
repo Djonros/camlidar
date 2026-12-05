@@ -5,15 +5,25 @@
 // this projects one frame into its canonical byte form so future fusion
 // stages can consume frames without a second serialization path.
 //
-// Canonical frame bytes (little-endian, fixed layout, versioned):
-//   [0..3]   magic "CDF1" (Camlidar Depth Frame v1)
-//   [4..7]   width, uint32 LE
-//   [8..11]  height, uint32 LE
-//   [12..15] depth_scale as float32 LE (meters per unit; 1.0 for float input)
-//   [16..23] timestamp_ns, uint64 LE
-//   [24..27] source tag, int32 LE (geometry::DepthSource)
-//   [28..31] reserved, 0
-//   [32..]   width*height float32 LE depth values in meters, row-major
+// Canonical frame bytes (little-endian, fixed layout, versioned). The frame
+// is self-contained: camera intrinsics and pose travel with the pixels, so
+// a consumer needs nothing but the byte stream.
+//   [0..3]    magic "CDF2" (Camlidar Depth Frame v2)
+//   [4..7]    width, uint32 LE
+//   [8..11]   height, uint32 LE
+//   [12..15]  depth_scale as float32 LE (meters per unit; 1.0 for float input)
+//   [16..23]  timestamp_ns, uint64 LE
+//   [24..27]  source tag, int32 LE (geometry::DepthSource)
+//   [28..31]  reserved, 0
+//   [32..39]  fx, float64 LE
+//   [40..47]  fy, float64 LE
+//   [48..55]  cx, float64 LE
+//   [56..63]  cy, float64 LE
+//   [64..67]  intrinsics width, uint32 LE
+//   [68..71]  intrinsics height, uint32 LE
+//   [72..103] pose rotation quaternion, 4 x float64 LE (x, y, z, w)
+//   [104..127] pose translation, 3 x float64 LE
+//   [128..]   width*height float32 LE depth values in meters, row-major
 //
 // The adapter copies into the caller-provided buffer: frame views are
 // borrowed and may be invalidated by the next next_frame() call, while
@@ -32,10 +42,10 @@
 namespace camlidar {
 namespace capture {
 
-inline constexpr std::size_t kFrameHeaderBytes = 32;
+inline constexpr std::size_t kFrameHeaderBytes = 128;
 inline constexpr std::size_t kFrameMagicBytes = 4;
-// "CDF1"
-inline constexpr std::array<std::uint8_t, 4> kFrameMagic = {'C', 'D', 'F', '1'};
+// "CDF2"
+inline constexpr std::array<std::uint8_t, 4> kFrameMagic = {'C', 'D', 'F', '2'};
 
 [[nodiscard]] inline std::size_t frame_bytes_size(const DepthFrame& frame) noexcept {
     return kFrameHeaderBytes +

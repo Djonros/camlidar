@@ -112,10 +112,17 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 - Capture-контракты: capture/IFrameSource (DepthFrame non-owning view,
   Next/Latest, borrow-семантика «валиден до следующего next_frame»),
   SyntheticFrameSource (детерминированный паттерн, конечный поток) и
-  FrameCodec (CDF1: заголовок 32B + float32 LE пиксели — каноническая
-  байтовая проекция кадра для pipeline-стыка). Платформенные источники
-  (ARKit sceneDepth / ARCore Depth API) реализуют IFrameSource в своих
-  инкрементах; ядро SDK не линкует.
+  FrameCodec (**CDF2**: самодостаточный кадр — заголовок 128B с intrinsics
+  fx/fy/cx/cy и pose (кватернион+трансляция), float64 LE, + float32 LE
+  пиксели). Платформенные источники (ARKit sceneDepth / ARCore Depth API)
+  реализуют IFrameSource в своих инкрементах; ядро SDK не линкует.
+- Fusion-инкремент: DepthUnprojector (pinhole unproject, float64,
+  детерминизм бит-в-бит), FusionStage (IPipelineStage над CDF2-потоком:
+  кадры через границы чанков буферизуются, checkpoint state FST1 с
+  маркером/версией/границами, surfel-mesh — вершина+вырожденный треугольник
+  на точку). Гарантии проверены тестами: split-чанки == aligned-чанки
+  бит-в-бит, pause/resume == uninterrupted бит-в-бит. Нормали сурфелей и
+  триангуляция — meshing-инкремент.
 - CI (GitHub Actions, commit 71bbaa2): core (windows-latest + ubuntu-24.04)
   — success; android (assembleDebug + JVM-тесты, arm64-v8a) — success;
   ios (xcframework + сборка приложения под симулятор) — success.

@@ -12,6 +12,7 @@ add_executable(camlidar_core_tests
     test_cpu_backend.cpp
     test_license.cpp
     test_capture_source.cpp
+    test_fusion.cpp
 )
 
 target_include_directories(camlidar_core_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/doctest)
