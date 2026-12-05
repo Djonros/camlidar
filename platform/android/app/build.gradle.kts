@@ -13,25 +13,27 @@ plugins {
 // CAMLIDAR_KEYSTORE_PATH is set (local builds), the existing file is used.
 // Without any keystore variables the release build falls back to the debug
 // key: installable for testing, clearly not for distribution.
-val keystoreB64: String? = System.getenv("CAMLIDAR_KEYSTORE_B64")
-val keystorePath: String? = System.getenv("CAMLIDAR_KEYSTORE_PATH")
-val keystorePassword: String? = System.getenv("CAMLIDAR_KEYSTORE_PASSWORD")
-val keyAlias: String? = System.getenv("CAMLIDAR_KEY_ALIAS")
-val keyPassword: String? = System.getenv("CAMLIDAR_KEY_PASSWORD")
+// Env values carry `env` prefixes: bare names would be shadowed by the
+// SigningConfig receiver properties inside the DSL block (self-assignment).
+val keystoreB64Env: String? = System.getenv("CAMLIDAR_KEYSTORE_B64")
+val keystorePathEnv: String? = System.getenv("CAMLIDAR_KEYSTORE_PATH")
+val keystorePasswordEnv: String? = System.getenv("CAMLIDAR_KEYSTORE_PASSWORD")
+val keyAliasEnv: String? = System.getenv("CAMLIDAR_KEY_ALIAS")
+val keyPasswordEnv: String? = System.getenv("CAMLIDAR_KEY_PASSWORD")
 
 val releaseKeystoreFile: File? = when {
-    !keystoreB64.isNullOrEmpty() -> {
-        val decoded = Base64.getDecoder().decode(keystoreB64)
+    !keystoreB64Env.isNullOrEmpty() -> {
+        val decoded = Base64.getDecoder().decode(keystoreB64Env)
         val out = File(layout.buildDirectory.get().asFile, "release-keystore.jks")
         out.parentFile.mkdirs()
         out.writeBytes(decoded)
         out
     }
-    !keystorePath.isNullOrEmpty() -> File(keystorePath)
+    !keystorePathEnv.isNullOrEmpty() -> File(keystorePathEnv)
     else -> null
 }
 val hasReleaseSigning = releaseKeystoreFile != null &&
-    !keystorePassword.isNullOrEmpty() && !keyAlias.isNullOrEmpty()
+    !keystorePasswordEnv.isNullOrEmpty() && !keyAliasEnv.isNullOrEmpty()
 
 android {
     namespace = "ru.camlidar.app"
@@ -72,9 +74,9 @@ android {
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = releaseKeystoreFile
-                storePassword = keystorePassword
-                keyAlias = keyAlias
-                keyPassword = keyPassword ?: keystorePassword
+                storePassword = keystorePasswordEnv
+                keyAlias = keyAliasEnv
+                keyPassword = keyPasswordEnv ?: keystorePasswordEnv
             }
         }
     }
