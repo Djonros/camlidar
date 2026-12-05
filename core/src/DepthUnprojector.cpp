@@ -38,11 +38,12 @@ Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
                 continue;
             }
 
-            const double px = (static_cast<double>(x) - header.intrinsics.cx) * d /
+            const double df = static_cast<double>(d);
+            const double px = (static_cast<double>(x) - header.intrinsics.cx) * df /
                               header.intrinsics.fx;
-            const double py = (static_cast<double>(y) - header.intrinsics.cy) * d /
+            const double py = (static_cast<double>(y) - header.intrinsics.cy) * df /
                               header.intrinsics.fy;
-            const double pz = static_cast<double>(d);
+            const double pz = df;
 
             // world = R * camera + t, via the pose matrix (column-major
             // Eigen; [i] indexing stays explicit for determinism).
