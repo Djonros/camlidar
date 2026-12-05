@@ -19,7 +19,6 @@ namespace {
 //   [28..]   pending bytes (partial frame prefix)
 constexpr std::array<std::uint8_t, 4> kStateMarker = {'F', 'S', 'T', '1'};
 constexpr std::uint32_t kStateVersion = 1;
-constexpr std::size_t kStateFixedBytes = 28;
 constexpr std::size_t kMaxPendingBytes = 64u * 1024u * 1024u;  // sanity bound
 }  // namespace
 
