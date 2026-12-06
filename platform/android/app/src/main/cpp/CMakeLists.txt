@@ -22,9 +22,14 @@ add_subdirectory(${CAMLIDAR_ROOT_DIR}/third_party/ed25519 ${CMAKE_BINARY_DIR}/ed
 
 add_library(camlidar_jni SHARED
     CamlidarJni.cpp
+    CamlidarCapture.cpp
     # Core sources are compiled into the JNI shared object; the JNI layer is
     # the only exported surface (all camlidar symbols stay hidden).
     ${CAMLIDAR_CORE_DIR}/src/Logger.cpp
+    # Capture increment: unproject + mesh + fusion feed the scan session.
+    ${CAMLIDAR_CORE_DIR}/src/DepthUnprojector.cpp
+    ${CAMLIDAR_CORE_DIR}/src/ScreenSpaceMesher.cpp
+    ${CAMLIDAR_CORE_DIR}/src/FusionStage.cpp
     ${CAMLIDAR_CORE_DIR}/src/MemoryBudget.cpp
     ${CAMLIDAR_CORE_DIR}/src/CheckpointStore.cpp
     ${CAMLIDAR_CORE_DIR}/src/PipelineRunner.cpp

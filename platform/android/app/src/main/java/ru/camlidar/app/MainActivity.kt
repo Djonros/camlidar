@@ -7,14 +7,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
     // Bumped after every license change so CoreStatusScreen re-reads the
     // core state (imports through "Open with" happen outside its recompose).
     private var licenseVersion by mutableIntStateOf(1)
+
+    // Two-screen shell: Scan (capture increment) and the status/license hub.
+    private var screen by mutableStateOf("status")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,14 +36,42 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface {
-                    CoreStatusScreen(
+                    AppScreen(
+                        licenseVersion = licenseVersion,
                         coreVersion = CamlidarJni.coreVersion(),
                         backendName = CamlidarJni.backendName(),
                         memoryBudgetBytes = budgetBytes,
-                        licenseVersion = licenseVersion,
                     )
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun AppScreen(
+        licenseVersion: Int,
+        coreVersion: String,
+        backendName: String,
+        memoryBudgetBytes: Long,
+    ) {
+        val activity = this
+        var lang by androidx.compose.runtime.remember {
+            androidx.compose.runtime.mutableStateOf(L10n.load(activity))
+        }
+        when (screen) {
+            "scan" -> ScanScreen(
+                lang = lang,
+                onBack = { screen = "status" },
+            )
+            else -> CoreStatusScreen(
+                coreVersion = coreVersion,
+                backendName = backendName,
+                memoryBudgetBytes = memoryBudgetBytes,
+                licenseVersion = licenseVersion,
+                lang = lang,
+                onLangChange = { lang = it },
+                onOpenScan = { screen = "scan" },
+            )
         }
     }
 

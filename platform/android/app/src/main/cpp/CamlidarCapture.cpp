@@ -1,0 +1,215 @@
+#include <jni.h>
+
+#include <array>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "camlidar/capture/FusionStage.h"
+#include "camlidar/capture/FrameCodec.h"
+#include "camlidar/export/ObjWriter.h"
+#include "camlidar/export/PlyWriter.h"
+#include "camlidar/license/Entitlement.h"
+#include "camlidar/log/Logger.h"
+#include "camlidar/memory/MemoryBudget.h"
+
+namespace {
+
+// One fusion session per app process: created by scanStart, fed by
+// scanAddFrame, drained by the preview/mesh/export calls. All scan JNI
+// calls come from the GL render thread (ScanRenderer), so a plain member
+// pointer is sufficient synchronization.
+camlidar::capture::FusionStage* g_fusion = nullptr;
+
+// Last error code from the most recent scan JNI call (CoreError values).
+jint g_last_error = 0;
+
+jint error_code(const camlidar::Error& error) {
+    g_last_error = static_cast<jint>(error.code);
+    return g_last_error;
+}
+
+jint ok() {
+    g_last_error = 0;
+    return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/,
+                                               jlong total_ram_bytes) {
+    if (g_fusion != nullptr) {
+        delete g_fusion;
+        g_fusion = nullptr;
+    }
+    if (total_ram_bytes > 0) {
+        camlidar::memory::global_memory_budget().set_total_ram_bytes(
+            static_cast<std::uint64_t>(total_ram_bytes));
+    }
+
+    // Depth validity window mirrors ARCore guidance (developer guide):
+    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh; 8 m step
+    // filter drops pixels on depth discontinuities (edges of objects).
+    camlidar::capture::FusionOptions options;
+    options.min_depth = 0.3f;
+    options.max_depth = 8.0f;
+    options.max_depth_step = 0.10f;
+    g_fusion = new (std::nothrow) camlidar::capture::FusionStage(options);
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 0});
+    }
+    return ok();
+}
+
+JNIEXPORT void JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanStop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    delete g_fusion;
+    g_fusion = nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/) {
+    if (g_fusion != nullptr) {
+        delete g_fusion;
+    }
+    g_fusion = nullptr;
+    g_last_error = 0;
+}
+
+// Feeds one CDF2-encoded frame into the fusion stage. Returns a CoreError
+// code; scanGetLastError returns the same value for the status line.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
+                                                  jbyteArray frame_bytes, jint length) {
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
+    }
+    if (frame_bytes == nullptr || length <= 0) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
+    }
+    const jsize available = env->GetArrayLength(frame_bytes);
+    const jint n = length <= available ? length : available;
+    std::vector<jbyte> bytes(static_cast<std::size_t>(n));
+    env->GetByteArrayRegion(frame_bytes, 0, n, bytes.data());
+    auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+        reinterpret_cast<const std::byte*>(bytes.data()),
+        static_cast<std::size_t>(n),
+        0,
+        1,
+    });
+    if (!status) {
+        return error_code(status.error());
+    }
+    return ok();
+}
+
+// [frames_fused, point_count, triangle_count] or null before scanStart.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    const jlong stats[3] = {
+        static_cast<jlong>(g_fusion->frames_fused()),
+        static_cast<jlong>(g_fusion->point_count()),
+        static_cast<jlong>(g_fusion->triangle_count()),
+    };
+    jlongArray out = env->NewLongArray(3);
+    env->SetLongArrayRegion(out, 0, 3, stats);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanGetLastError(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return g_last_error;
+}
+
+// Packed float32 vertex stream [x,y,z,nx,ny,nz] * point_count for the GL
+// preview; interleaved so one VBO serves both attributes. Null before
+// scanStart; empty array while the cloud is still empty.
+JNIEXPORT jfloatArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshVertices(JNIEnv* env, jobject /*thiz*/) {
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    const std::size_t count = g_fusion->point_count();
+    std::vector<float> packed(count * 6);
+    const std::vector<double>& points = g_fusion->points();
+    const std::vector<double>& normals = g_fusion->normals();
+    for (std::size_t i = 0; i < count; ++i) {
+        packed[i * 6 + 0] = static_cast<float>(points[i * 3 + 0]);
+        packed[i * 6 + 1] = static_cast<float>(points[i * 3 + 1]);
+        packed[i * 6 + 2] = static_cast<float>(points[i * 3 + 2]);
+        packed[i * 6 + 3] = static_cast<float>(normals[i * 3 + 0]);
+        packed[i * 6 + 4] = static_cast<float>(normals[i * 3 + 1]);
+        packed[i * 6 + 5] = static_cast<float>(normals[i * 3 + 2]);
+    }
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(packed.size()));
+    env->SetFloatArrayRegion(out, 0, static_cast<jsize>(packed.size()), packed.data());
+    return out;
+}
+
+// Triangle index stream (flat, 3 per face) for the GL preview.
+JNIEXPORT jintArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshIndices(JNIEnv* env, jobject /*thiz*/) {
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    const std::vector<std::uint32_t>& tris = g_fusion->triangles();
+    jintArray out = env->NewIntArray(static_cast<jsize>(tris.size()));
+    if (!tris.empty()) {
+        std::vector<jint> indices(tris.size());
+        for (std::size_t i = 0; i < tris.size(); ++i) {
+            indices[i] = static_cast<jint>(tris[i]);
+        }
+        env->SetIntArrayRegion(out, 0, static_cast<jsize>(indices.size()), indices.data());
+    }
+    return out;
+}
+
+// Writes the fused mesh to path (UTF-8). The exporters consult the
+// entitlement gate first: no license -> CoreError::LicenseRequired (7).
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
+                                                jbyteArray path_bytes, jint format) {
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 2});
+    }
+    if (path_bytes == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
+    }
+    const jsize size = env->GetArrayLength(path_bytes);
+    std::vector<char> path(static_cast<std::size_t>(size) + 1, '\0');
+    if (size > 0) {
+        env->GetByteArrayRegion(path_bytes, 0, size, reinterpret_cast<jbyte*>(path.data()));
+    }
+
+    camlidar::geometry::Mesh mesh = g_fusion->build_mesh();
+    camlidar::export_::ExportOptions options;
+
+    camlidar::Error error{};
+    if (format == 0) {
+        camlidar::export_::PlyWriter writer;
+        auto result = writer.write(mesh, path.data(), options);
+        if (!result) {
+            error = result.error();
+        }
+    } else if (format == 1) {
+        camlidar::export_::ObjWriter writer;
+        auto result = writer.write(mesh, path.data(), options);
+        if (!result) {
+            error = result.error();
+        }
+    } else {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 1});
+    }
+    if (error.code != camlidar::CoreError::None) {
+        return error_code(error);
+    }
+    return ok();
+}
+
+}  // extern "C"

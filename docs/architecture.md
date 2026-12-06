@@ -140,3 +140,15 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
 - Свифт/C++ interop через CamlidarCore.xcframework — линковка приложения
   подтверждена CI (сборка под симулятор).
 - На-девайс прогон (камера/глубина) — следующий capture-инкремент.
+- Capture-инкремент (Android): ARCore Depth API (`acquireDepthImage16Bits`,
+  u16 LE миллиметры, `DepthMode.AUTOMATIC`) → CDF2-кадры (интринсики depth =
+  `Camera.getTextureIntrinsics()`, масштабированные к размеру depth-картинки
+  по официальной формуле сэмпла raw_depth_java; pose камеры ARCore
+  (OpenGL-конвенция −Z вперёд) конвертируется композицией с флипом
+  diag(1,−1,−1) — кватернион `q ⊗ (s,0,0,s)`, s=√½ — в конвенцию ядра +Z
+  вперёд, Y вниз). JNI-сессия фьюжна (CamlidarCapture.cpp → FusionStage):
+  start/addFrame/stats/vertices/indices/export; превью — GL_POINTS/треуголь-
+  ники в GLSurfaceView (бесплатно), экспорт PLY/OBJ через SAF-CreateDocument
+  с лицензионным гейтом Entitlement (ERR_LICENSE_REQUIRED). Чистая конверсия
+  — ArCoreMath (JVM-тесты ArCoreMathTest); строки — L10n (scan*). Живой прогон
+  на устройстве — вручную (CI собирает, но не сканирует).

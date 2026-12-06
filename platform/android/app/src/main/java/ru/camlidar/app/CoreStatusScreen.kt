@@ -55,10 +55,13 @@ fun CoreStatusScreen(
     backendName: String,
     memoryBudgetBytes: Long,
     licenseVersion: Int,
+    lang: L10n.Lang,
+    onLangChange: (L10n.Lang) -> Unit,
+    onOpenScan: () -> Unit,
 ) {
     val context = LocalContext.current
-    // App-wide language choice (RU/EN), persisted in app-private prefs.
-    var lang by remember { mutableStateOf(L10n.load(context)) }
+    // App-wide language choice (RU/EN), persisted in app-private prefs;
+    // owned by MainActivity so the choice survives screen switches.
     val s = L10n.strings(lang)
     val deviceCode = remember { DeviceCode.displayCode(context) }
     // Keyed on licenseVersion: MainActivity bumps it after an import through
@@ -97,6 +100,11 @@ fun CoreStatusScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(text = "Camlidar", style = MaterialTheme.typography.headlineMedium)
+
+        Button(onClick = onOpenScan) {
+            Text(text = s.scanTitle)
+        }
+
         Text(text = sub(s.coreLabel, coreVersion), style = MaterialTheme.typography.bodyMedium)
         Text(text = sub(s.backendLabel, backendName), style = MaterialTheme.typography.bodyMedium)
         Text(
@@ -193,7 +201,7 @@ fun CoreStatusScreen(
             androidx.compose.material3.FilterChip(
                 selected = lang == L10n.Lang.EN,
                 onClick = {
-                    lang = L10n.Lang.EN
+                    onLangChange(L10n.Lang.EN)
                     L10n.save(context, L10n.Lang.EN)
                     status = licenseStatusText(lang)
                 },
@@ -202,7 +210,7 @@ fun CoreStatusScreen(
             androidx.compose.material3.FilterChip(
                 selected = lang == L10n.Lang.RU,
                 onClick = {
-                    lang = L10n.Lang.RU
+                    onLangChange(L10n.Lang.RU)
                     L10n.save(context, L10n.Lang.RU)
                     status = licenseStatusText(lang)
                 },

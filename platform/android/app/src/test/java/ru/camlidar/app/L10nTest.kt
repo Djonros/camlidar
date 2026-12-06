@@ -45,4 +45,24 @@ class L10nTest {
         )
         assertEquals("у вас последняя версия (0.1.1)", L10n.sub(ru.latestVersion, "0.1.1"))
     }
+
+    @Test
+    fun scanStringsMirrorInBothLanguages() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        assertTrue(en.scanTitle.isNotBlank())
+        assertTrue(ru.scanTitle.isNotBlank())
+        assertTrue(en.scanStatsLine.contains("%s") && en.scanStatsLine.countOf("%s") == 3)
+        assertTrue(ru.scanStatsLine.contains("%s") && ru.scanStatsLine.countOf("%s") == 3)
+        assertTrue(en.scanExportNeedsLicense.contains("license"))
+        assertTrue(ru.scanExportNeedsLicense.contains("лиценз"))
+        assertEquals(
+            "frames: 12, points: 3456, triangles: 789",
+            L10n.sub3(en.scanStatsLine, "12", "3456", "789"),
+        )
+        assertEquals(
+            "кадров: 12, точек: 3456, треугольников: 789",
+            L10n.sub3(ru.scanStatsLine, "12", "3456", "789"),
+        )
+    }
 }

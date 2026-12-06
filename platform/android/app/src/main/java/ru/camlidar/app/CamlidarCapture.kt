@@ -1,0 +1,44 @@
+package ru.camlidar.app
+
+/**
+ * JNI bridge to the scan session (CamlidarCapture.cpp). One fusion session
+ * per process; all calls must come from the GL render thread (ScanRenderer),
+ * mirroring the ARCore update loop. Error codes follow CoreError (Error.h):
+ * 0 ok, 1 invalid argument, 3 out of memory, 6 cancelled, 7 license
+ * required.
+ */
+object CamlidarCapture {
+    init {
+        System.loadLibrary("camlidar_jni")
+    }
+
+    /** Creates (or recreates) the fusion session; sets the memory budget. */
+    external fun scanStart(totalRamBytes: Long): Int
+
+    /** Drops the session without freeing preview buffers held in Kotlin. */
+    external fun scanStop()
+
+    /** Full reset: session + last error. */
+    external fun scanReset()
+
+    /** Feeds one CDF2-encoded frame; [length] bytes from the front. */
+    external fun scanAddFrame(frameBytes: ByteArray, length: Int): Int
+
+    /** [framesFused, pointCount, triangleCount] or null before scanStart. */
+    external fun scanStats(): LongArray?
+
+    /** Last CoreError code from any scan call (0 after scanReset). */
+    external fun scanGetLastError(): Int
+
+    /** Packed float32 [x,y,z,nx,ny,nz] per point for the GL preview. */
+    external fun scanMeshVertices(): FloatArray?
+
+    /** Flat triangle vertex indices (3 per face) for the GL preview. */
+    external fun scanMeshIndices(): IntArray?
+
+    /**
+     * Writes the fused mesh: format 0 = PLY, 1 = OBJ. Exporters consult the
+     * entitlement gate, so ERR_LICENSE_REQUIRED means "export locked".
+     */
+    external fun scanExport(pathBytes: ByteArray, format: Int): Int
+}

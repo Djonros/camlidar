@@ -1,0 +1,419 @@
+package ru.camlidar.app
+
+import android.content.Context
+import android.media.Image
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import com.google.ar.core.Config
+import com.google.ar.core.Frame
+import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
+import com.google.ar.core.exceptions.CameraNotAvailableException
+import com.google.ar.core.exceptions.NotTrackingException
+import com.google.ar.core.exceptions.UnavailableApkTooOldException
+import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
+import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
+import com.google.ar.core.exceptions.UnavailableSdkTooOldException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+/**
+ * ARCore capture loop (docs/architecture.md, capture increment) plus the
+ * free 3D point-cloud preview.
+ *
+ * Threading mirrors canonical ARCore apps: the session lives on the GL
+ * thread; onDrawFrame calls session.update(), converts the depth image to
+ * CDF2 bytes and feeds CamlidarCapture. Compose reads stats through the
+ * callback, always marshalled onto the main thread.
+ */
+class ScanRenderer(
+    private val context: Context,
+    private val onStats: (frames: Long, points: Long, triangles: Long, tracking: Boolean) -> Unit,
+    private val onError: (message: String) -> Unit,
+) : GLSurfaceView.Renderer {
+
+    private var session: Session? = null
+    private var sessionFailed: Boolean = false
+
+    // Capture-side reusable buffers (GL thread only).
+    private var depthMeters: FloatArray = FloatArray(0)
+    private var frameBytes: ByteArray = ByteArray(0)
+
+    // Preview geometry, rebuilt after each fusion update (GL thread only).
+    private var vertexBuffer: FloatBuffer? = null
+    private var indexBuffer: ByteBuffer? = null
+    private var indexCount: Int = 0
+    private var lastFrames: Long = -1
+
+    // Shaders/program handles.
+    private var program = 0
+    private var positionHandle = 0
+    private var normalHandle = 0
+    private var mvpHandle = 0
+
+    private val mvpMatrix = FloatArray(16)
+
+    /** Creates/resumes the ARCore session and the fusion session. */
+    fun resumeSession() {
+        if (sessionFailed) {
+            return
+        }
+        if (session == null) {
+            try {
+                val s = Session(context)
+                if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                    val config = s.config
+                    config.depthMode = Config.DepthMode.AUTOMATIC
+                    s.configure(config)
+                } else {
+                    onError("depth_mode_unsupported")
+                    sessionFailed = true
+                    return
+                }
+                session = s
+            } catch (e: Exception) {
+                sessionFailed = true
+                onError(
+                    when (e) {
+                        is UnavailableArcoreNotInstalledException -> "arcore_not_installed"
+                        is UnavailableApkTooOldException -> "arcore_apk_too_old"
+                        is UnavailableSdkTooOldException -> "arcore_sdk_too_old"
+                        is UnavailableDeviceNotCompatibleException -> "device_not_compatible"
+                        else -> "arcore_session_failed"
+                    },
+                )
+                return
+            }
+        }
+        session?.resume()
+        CamlidarCapture.scanStart(RamInfo.totalBytes(context))
+    }
+
+    fun pauseSession() {
+        session?.pause()
+        CamlidarCapture.scanStop()
+    }
+
+    /** Drops the fusion state; the preview clears on the next frame. */
+    fun resetScan() {
+        CamlidarCapture.scanReset()
+        lastFrames = -1
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
+        program = buildProgram()
+        positionHandle = GLES20.glGetAttribLocation(program, "a_position")
+        normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
+        mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        GLES20.glViewport(0, 0, width, height)
+        Companion.storeViewport(width, height)
+        session?.setDisplayGeometry(rotation0, width, height)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        val s = session ?: run {
+            publishStats(tracking = false)
+            return
+        }
+
+        val frame: Frame = try {
+            s.update()
+        } catch (e: CameraNotAvailableException) {
+            onError("camera_unavailable")
+            publishStats(tracking = false)
+            return
+        }
+
+        val camera = frame.camera
+        val tracking = camera.trackingState == TrackingState.TRACKING
+
+        if (tracking) {
+            try {
+                captureFrame(s, frame)
+            } catch (e: NotTrackingException) {
+                // Tracking dropped mid-frame: skip this frame.
+            }
+        }
+        updatePreview()
+        publishStats(tracking = tracking)
+        drawCloud()
+    }
+
+    // ---- capture ----
+
+    private fun captureFrame(session: Session, frame: Frame) {
+        val depth: Image = frame.acquireDepthImage16Bits()
+        depth.use { image ->
+            val width = image.width
+            val height = image.height
+            val plane = image.planes[0]
+            val shortBuffer = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+
+            val intrinsics = frame.camera.textureIntrinsics
+            val texDims = intrinsics.imageDimensions
+            val k = ArCoreMath.depthIntrinsics(
+                intrinsics.focalLength[0], intrinsics.focalLength[1],
+                intrinsics.principalPoint[0], intrinsics.principalPoint[1],
+                texDims[0], texDims[1], width, height,
+            )
+            val pose = frame.camera.pose
+            val q = pose.rotationQuaternion
+            val t = pose.translation
+            val corePose = ArCoreMath.corePose(q[0], q[1], q[2], q[3], t[0], t[1], t[2])
+
+            val pixels = width * height
+            if (depthMeters.size < pixels) {
+                depthMeters = FloatArray(pixels)
+            }
+            for (i in 0 until pixels) {
+                depthMeters[i] = ArCoreMath.millimetersToMeters(shortBuffer.get(i)).toFloat()
+            }
+
+            val header = buildHeader(width, height, k, corePose, image.timestamp)
+            val total = Cdf2Codec.frameSize(width, height)
+            if (frameBytes.size < total) {
+                frameBytes = ByteArray(total)
+            }
+            Cdf2Codec.encode(header, depthMeters, pixels, frameBytes)
+
+            CamlidarCapture.scanAddFrame(frameBytes, total)
+        }
+    }
+
+    // Fixed 128-byte CDF2 header written from Kotlin so the codec stays
+    // byte-exact with capture/FrameCodec (little-endian throughout).
+    private fun buildHeader(
+        width: Int,
+        height: Int,
+        intrinsics: DoubleArray,
+        pose: DoubleArray,
+        timestampNs: Long,
+    ): ByteArray {
+        val header = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
+        header.put(Cdf2Codec.MAGIC)
+        header.putInt(width)
+        header.putInt(height)
+        header.putFloat(1.0f) // depth_scale: pixels are already meters
+        header.putLong(timestampNs)
+        header.putInt(Cdf2Codec.SOURCE_ARCORE_DEPTH)
+        header.putInt(0) // reserved
+        header.putDouble(intrinsics[0])
+        header.putDouble(intrinsics[1])
+        header.putDouble(intrinsics[2])
+        header.putDouble(intrinsics[3])
+        header.putInt(width) // intrinsics width
+        header.putInt(height) // intrinsics height
+        header.putDouble(pose[0])
+        header.putDouble(pose[1])
+        header.putDouble(pose[2])
+        header.putDouble(pose[3])
+        header.putDouble(pose[4])
+        header.putDouble(pose[5])
+        header.putDouble(pose[6])
+        return header.array()
+    }
+
+    // ---- preview ----
+
+    private fun updatePreview() {
+        val stats = CamlidarCapture.scanStats() ?: return
+        val frames = stats[0]
+        if (frames == lastFrames) {
+            return
+        }
+        lastFrames = frames
+        val verts = CamlidarCapture.scanMeshVertices()
+        if (verts == null || verts.isEmpty()) {
+            vertexBuffer = null
+            indexBuffer = null
+            indexCount = 0
+            return
+        }
+        val vb = vertexBuffer
+        if (vb == null || vb.capacity() < verts.size) {
+            vertexBuffer =
+                ByteBuffer.allocateDirect(verts.size * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        }
+        vertexBuffer!!.clear()
+        vertexBuffer!!.put(verts)
+        vertexBuffer!!.position(0)
+
+        val indices = CamlidarCapture.scanMeshIndices()
+        val n = indices?.size ?: 0
+        if (n > 0) {
+            val ib = indexBuffer
+            if (ib == null || ib.capacity() < n * 2) {
+                indexBuffer =
+                    ByteBuffer.allocateDirect(n * 2).order(ByteOrder.nativeOrder())
+            }
+            indexBuffer!!.clear()
+            for (v in indices) {
+                indexBuffer!!.putShort(v.toShort())
+            }
+            indexBuffer!!.position(0)
+        } else {
+            indexBuffer = null
+        }
+        indexCount = n
+    }
+
+    private fun publishStats(tracking: Boolean) {
+        val stats = CamlidarCapture.scanStats()
+        if (stats != null) {
+            onStats(stats[0], stats[1], stats[2], tracking)
+        }
+    }
+
+    private fun drawCloud() {
+        val vb = vertexBuffer ?: return
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glEnable(GLES20.GL_PROGRAM_POINT_SIZE)
+        GLES20.glUseProgram(program)
+
+        GLES20.glVertexAttribPointer(positionHandle, 3, GLES20.GL_FLOAT, false, 24, vb)
+        GLES20.glEnableVertexAttribArray(positionHandle)
+        vb.position(3)
+        GLES20.glVertexAttribPointer(normalHandle, 3, GLES20.GL_FLOAT, false, 24, vb)
+        GLES20.glEnableVertexAttribArray(normalHandle)
+        vb.position(0)
+
+        computeMvp()
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        val ib = indexBuffer
+        if (ib != null && indexCount > 0) {
+            GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, ib)
+        } else {
+            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vb.remaining() / 6)
+        }
+        GLES20.glDisableVertexAttribArray(normalHandle)
+        GLES20.glDisableVertexAttribArray(positionHandle)
+    }
+
+    /**
+     * Ortho view over the cloud's bounding box: camera placed back along
+     * +Z looking at the cloud center (core space: +Z is camera-forward, so
+     * the accumulated cloud sits in front of the first camera). Recomputed
+     * from scanStats' point bounds every frame - cheap (16 floats).
+     */
+    private fun computeMvp() {
+        val stats = CamlidarCapture.scanStats() ?: return
+        // Bounding box in core world space, computed from the packed buffer.
+        val vb = vertexBuffer ?: return
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+        var i = 0
+        val n = vb.remaining() / 6
+        while (i < n) {
+            val x = vb.get(i * 6 + 0)
+            val y = vb.get(i * 6 + 1)
+            val z = vb.get(i * 6 + 2)
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+            if (z < minZ) minZ = z
+            if (z > maxZ) maxZ = z
+            ++i
+        }
+        if (minX > maxX || minY > maxY || minZ > maxZ) {
+            return
+        }
+        val cx = (minX + maxX) / 2f
+        val cy = (minY + maxY) / 2f
+        val cz = (minZ + maxZ) / 2f
+        val radius = maxOf(maxX - minX, maxY - minY, maxZ - minZ) / 2f
+        val safeRadius = if (radius > 0.01f) radius else 0.5f
+        val dist = safeRadius * 2.5f
+
+        // Simple view: eye at (cx, cy, cz + dist), looking down -Z at center.
+        val view = FloatArray(16)
+        android.opengl.Matrix.setLookAtM(view, 0, cx, cy, cz + dist, cx, cy, cz, 0f, 1f, 0f)
+        val aspect = viewportWH.first.toFloat() / viewportWH.second.toFloat()
+        val proj = FloatArray(16)
+        android.opengl.Matrix.perspectiveM(
+            proj, 0, 50f, aspect, dist - safeRadius * 1.2f, dist + safeRadius * 1.2f,
+        )
+        val mvp = FloatArray(16)
+        android.opengl.Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+        System.arraycopy(mvp, 0, mvpMatrix, 0, 16)
+    }
+
+    private fun buildProgram(): Int {
+        val vertex = """
+            attribute vec3 a_position;
+            attribute vec3 a_normal;
+            uniform mat4 u_mvp;
+            varying vec3 v_normal;
+            void main() {
+                gl_Position = u_mvp * vec4(a_position, 1.0);
+                v_normal = a_normal;
+            }
+        """.trimIndent()
+        val fragment = """
+            precision mediump float;
+            varying vec3 v_normal;
+            void main() {
+                vec3 n = normalize(v_normal);
+                float shade = 0.45 + 0.55 * abs(n.z);
+                gl_FragColor = vec4(0.35 * shade, 0.75 * shade, 0.95 * shade, 1.0);
+            }
+        """.trimIndent()
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragment)
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, vs)
+        GLES20.glAttachShader(p, fs)
+        GLES20.glLinkProgram(p)
+        return p
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+
+    companion object {
+        // Portrait-locked activity; camera-to-display rotation is fixed.
+        private const val rotation0 = 0
+
+        // Cached viewport size: setDisplayGeometry + preview aspect.
+        private var viewportW = 1
+        private var viewportH = 1
+        private val viewportWH: Pair<Int, Int>
+            get() = Pair(viewportW, viewportH)
+
+        fun storeViewport(width: Int, height: Int) {
+            viewportW = width
+            viewportH = height
+        }
+    }
+}
+
+/** CDF2 constants mirrored from core capture/FrameCodec.h. */
+object Cdf2Codec {
+    val MAGIC = byteArrayOf('C'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '2'.code.toByte())
+    const val SOURCE_ARCORE_DEPTH = 2 // geometry::DepthSource::AresCoreDepth
+
+    /** Full CDF2 frame size in bytes: 128-byte header + width*height f32. */
+    fun frameSize(width: Int, height: Int): Int = 128 + width * height * 4
+
+    /** Writes pixels into out at offset 128 (float32 LE, meters). */
+    fun encode(header: ByteArray, depthMeters: FloatArray, pixels: Int, out: ByteArray) {
+        System.arraycopy(header, 0, out, 0, 128)
+        val pixelBuf = ByteBuffer.wrap(out, 128, pixels * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val asFloat = pixelBuf.asFloatBuffer()
+        asFloat.put(depthMeters, 0, pixels)
+    }
+}

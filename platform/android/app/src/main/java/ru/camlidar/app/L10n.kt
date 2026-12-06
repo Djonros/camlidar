@@ -75,6 +75,20 @@ object L10n {
         val licenseRejected: String,
         val licenseRequestSubject: String,
         val licenseRequestBody: (deviceCode: String, deviceDescription: String) -> String,
+        val scanTitle: String,
+        val scanCameraNeeded: String,
+        val scanGrantCamera: String,
+        val scanTrackingOk: String,
+        val scanTrackingLost: String,
+        val scanStatsLine: String,
+        val scanReset: String,
+        val scanExportPly: String,
+        val scanExportObj: String,
+        val scanExportNeedsLicense: String,
+        val scanExportFailed: String,
+        val scanExportSaved: String,
+        val scanExportCopyFailed: String,
+        val scanBack: String,
     )
 
     fun strings(lang: Lang): Strings = when (lang) {
@@ -118,6 +132,20 @@ object L10n {
                     "Устройство: $deviceDescription\n\n" +
                     "Спасибо."
             },
+            scanTitle = "Сканирование",
+            scanCameraNeeded = "для сканирования нужен доступ к камере",
+            scanGrantCamera = "Разрешить камеру",
+            scanTrackingOk = "трекинг: активен — медленно обходите объект",
+            scanTrackingLost = "трекинг потерян — двигайте телефон плавно",
+            scanStatsLine = "кадров: %s, точек: %s, треугольников: %s",
+            scanReset = "Сбросить скан",
+            scanExportPly = "Экспорт PLY (по лицензии)",
+            scanExportObj = "Экспорт OBJ (по лицензии)",
+            scanExportNeedsLicense = "экспорт закрыт — нужна лицензия",
+            scanExportFailed = "экспорт не удался",
+            scanExportSaved = "файл сохранён",
+            scanExportCopyFailed = "не удалось сохранить файл",
+            scanBack = "Назад",
         )
         Lang.EN -> Strings(
             languageLabel = "Language",
@@ -159,6 +187,20 @@ object L10n {
                     "Device: $deviceDescription\n\n" +
                     "Thank you."
             },
+            scanTitle = "Scan",
+            scanCameraNeeded = "camera access is required for scanning",
+            scanGrantCamera = "Grant camera access",
+            scanTrackingOk = "tracking: active - move slowly around the object",
+            scanTrackingLost = "tracking lost - move the phone smoothly",
+            scanStatsLine = "frames: %s, points: %s, triangles: %s",
+            scanReset = "Reset scan",
+            scanExportPly = "Export PLY (license required)",
+            scanExportObj = "Export OBJ (license required)",
+            scanExportNeedsLicense = "export locked - a license is required",
+            scanExportFailed = "export failed",
+            scanExportSaved = "file saved",
+            scanExportCopyFailed = "could not save the file",
+            scanBack = "Back",
         )
     }
 
@@ -168,4 +210,10 @@ object L10n {
     /** Two sequential "%s" substitutions, left-to-right. */
     fun sub2(template: String, arg1: String, arg2: String): String =
         template.replaceFirst("%s", arg1).replaceFirst("%s", arg2)
+
+    /** Three sequential "%s" substitutions, left-to-right. */
+    fun sub3(template: String, arg1: String, arg2: String, arg3: String): String =
+        template.replaceFirst("%s", arg1)
+            .replaceFirst("%s", arg2)
+            .replaceFirst("%s", arg3)
 }

@@ -125,6 +125,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
 
+    // ARCore (Depth API): depth-from-motion capture (docs/architecture.md).
+    implementation("com.google.ar:core:1.49.0")
+
     // JUnit only: native core tests live in ctest; Android unit tests cover
     // JNI bridging logic that is testable on the JVM.
     testImplementation("junit:junit:4.13.2")
