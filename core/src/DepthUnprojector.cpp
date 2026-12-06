@@ -9,7 +9,9 @@ namespace {
 
 // True when the pixel depth differs from any accepted 4-neighbour by more
 // than max_depth_step (discontinuity). Neighbours outside the image count
-// as continuous; non-finite neighbours mark the pixel discontinuous.
+// as continuous; missing neighbours (0 = no estimate) are holes and never
+// mark the pixel discontinuous (a hole is not a depth step); non-finite
+// neighbours mark the pixel discontinuous.
 bool near_discontinuity(const float* depth, std::uint32_t width, std::uint32_t height,
                         std::uint32_t x, std::uint32_t y, float max_step) {
     const float d = depth[static_cast<std::size_t>(y) * width + x];
@@ -20,6 +22,9 @@ bool near_discontinuity(const float* depth, std::uint32_t width, std::uint32_t h
         y + 1 < height ? depth[static_cast<std::size_t>(y + 1) * width + x] : d,
     };
     for (const float n : neighbours) {
+        if (n == 0.0f) {
+            continue;  // missing estimate: a hole in the depth map
+        }
         if (!std::isfinite(n)) {
             return true;
         }
@@ -92,9 +97,12 @@ Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
 
             // Normal: cross product of the neighbouring pixel rays, in
             // camera space first, then rotated into world space (rotation
-            // only - normals are directions). Border pixels and pixels next
-            // to filtered neighbours keep a zero normal (no triangles are
-            // built across them either way).
+            // only - normals are directions). The operand order makes the
+            // constant-depth normal -z: toward the camera, matching the
+            // mesher winding ("diag -> left -> i", whose right-hand-rule
+            // normal is also -z), so exported meshes light correctly.
+            // Border pixels and pixels next to filtered neighbours keep a
+            // zero normal (no triangles are built across them either way).
             Eigen::Vector3d world_normal = Eigen::Vector3d::Zero();
             const bool has_left = x > 0;
             const bool has_up = y > 0;
@@ -104,7 +112,7 @@ Result<UnprojectedFrame, Error> DepthUnprojector::unproject(
                 if (std::isfinite(dl) && std::isfinite(du)) {
                     const Eigen::Vector3d cam_left = camera_point(x - 1, y, dl);
                     const Eigen::Vector3d cam_up = camera_point(x, y - 1, du);
-                    Eigen::Vector3d n = (cam_left - camera).cross(cam_up - camera);
+                    Eigen::Vector3d n = (cam_up - camera).cross(cam_left - camera);
                     const double len = n.norm();
                     if (len > 1e-12) {
                         n /= len;

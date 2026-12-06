@@ -27,6 +27,13 @@ std::mutex g_fusion_mutex;
 // Last error code from the most recent scan JNI call (CoreError values).
 jint g_last_error = 0;
 
+// Hard cloud cap derived from the 40%-of-RAM budget at scanStart. The
+// fusion stage itself still has its sanity bounds; this keeps a long scan
+// from growing past the memory budget (points + normals are 48 bytes per
+// point; triangles are bounded by points, so points dominate).
+constexpr std::size_t kBytesPerCloudPoint = 48;
+std::size_t g_max_cloud_points = 0;  // 0 = unlimited (budget unavailable)
+
 jint error_code(const camlidar::Error& error) {
     g_last_error = static_cast<jint>(error.code);
     return g_last_error;
@@ -55,15 +62,25 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     }
 
     // Depth validity window mirrors ARCore guidance (developer guide):
-    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh; 8 m step
-    // filter drops pixels on depth discontinuities (edges of objects).
+    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh. The step
+    // filter drops pixels between neighbouring depths differing by more
+    // than max_depth_step; depth-from-motion noise grows quadratically
+    // with distance, so the threshold is generous (0.35 m) to keep far
+    // geometry instead of rejecting most of it.
     camlidar::capture::FusionOptions options;
     options.min_depth = 0.3f;
     options.max_depth = 8.0f;
-    options.max_depth_step = 0.10f;
+    options.max_depth_step = 0.35f;
     g_fusion = new (std::nothrow) camlidar::capture::FusionStage(options);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 0});
+    }
+    g_max_cloud_points = 0;
+    const std::uint64_t budget =
+        camlidar::memory::global_memory_budget().budget_bytes();
+    if (budget > 0) {
+        g_max_cloud_points =
+            static_cast<std::size_t>(budget / kBytesPerCloudPoint);
     }
     return ok();
 }
@@ -80,6 +97,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     delete g_fusion;
     g_fusion = nullptr;
+    g_max_cloud_points = 0;
     g_last_error = 0;
 }
 
@@ -88,9 +106,6 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
                                                   jbyteArray frame_bytes, jint length) {
-    if (g_fusion == nullptr) {
-        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
-    }
     if (frame_bytes == nullptr || length <= 0) {
         return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
     }
@@ -98,9 +113,17 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     const jint n = length <= available ? length : available;
     std::vector<jbyte> bytes(static_cast<std::size_t>(n));
     env->GetByteArrayRegion(frame_bytes, 0, n, bytes.data());
+    // Pointer checks belong under the mutex: a null-check racing scanReset
+    // from the main thread is formally a data race (UB).
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
+    }
+    // Budget cap: stop fusing before the cloud outgrows the memory
+    // budget; the caller surfaces OutOfMemory through the status line.
+    if (g_max_cloud_points != 0 &&
+        g_fusion->point_count() >= g_max_cloud_points) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 2});
     }
     auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.data()),

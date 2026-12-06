@@ -82,15 +82,25 @@ class ScanRenderer(
     // already stopped.
     @Volatile private var captureState: CaptureState = CaptureState.IDLE
 
+    // Frame gate against unbounded cloud growth (see captureFrame): a frame
+    // is fused only when the camera pose moved enough since the last fused
+    // one, or after this many captured-but-skipped frames as a fallback.
+    // Written on the GL thread; reset from the main thread (stop/reset), so
+    // both are volatile.
+    @Volatile private var lastFusedPose = DoubleArray(0)
+    @Volatile private var framesSinceFused = 0
+
     // Capture-side reusable buffers (GL thread only).
     private var depthMeters: FloatArray = FloatArray(0)
     private var frameBytes: ByteArray = ByteArray(0)
 
-    // Preview geometry, rebuilt after each fusion update (GL thread only).
+    // Preview geometry, rebuilt after each fusion update (GL thread only);
+    // lastFrames is also cleared from the main thread (resetScan), so it is
+    // volatile.
     private var vertexBuffer: FloatBuffer? = null
     private var indexBuffer: ByteBuffer? = null
     private var indexCount: Int = 0
-    private var lastFrames: Long = -1
+    @Volatile private var lastFrames: Long = -1
 
     // Shaders/program handles.
     private var program = 0
@@ -123,6 +133,19 @@ class ScanRenderer(
                 scheduleRetry()
                 postErrorOnce(failureCode(e, "resume"))
             }
+        }
+        // The ARCore session survives ON_PAUSE; the fusion session must
+        // too. If it is gone (first launch, after Reset), recreate it so
+        // resume into an armed capture keeps accumulating.
+        ensureFusionSession()
+    }
+
+    // Creates the fusion session when absent. Never deletes an existing
+    // one: scanStart is only called after scanStats() returned null, i.e.
+    // after an explicit Reset or the very first launch.
+    private fun ensureFusionSession() {
+        if (CamlidarCapture.scanStats() == null) {
+            CamlidarCapture.scanStart(RamInfo.totalBytes(context))
         }
     }
 
@@ -174,7 +197,7 @@ class ScanRenderer(
         // instead of capture silently resuming mid-failure.
         captureState = CaptureState.IDLE
         postCaptureState()
-        CamlidarCapture.scanStart(RamInfo.totalBytes(context))
+        ensureFusionSession()
     }
 
     // Discards a broken session: null it under the lock so the GL thread
@@ -199,11 +222,14 @@ class ScanRenderer(
         }
         captureState = CaptureState.IDLE
         postCaptureState()
-        CamlidarCapture.scanStop()
         vertexBuffer = null
         indexBuffer = null
         indexCount = 0
         lastFrames = -1
+        // The rebuilt session's pose has no continuity with the discarded
+        // one: force the next Start to fuse immediately.
+        lastFusedPose = DoubleArray(0)
+        framesSinceFused = 0
     }
 
     // Binds the GL-thread OES texture to the current session before its
@@ -285,7 +311,11 @@ class ScanRenderer(
             } catch (_: Exception) {
             }
         }
-        CamlidarCapture.scanStop()
+        // Deliberately no scanStop(): ON_PAUSE fires for every background
+        // trip and for the SAF export dialog; deleting the fusion session
+        // here silently killed the accumulated scan. Pausing capture keeps
+        // the cloud; resumeSession recreates the fusion session if it was
+        // never created (or was Reset).
     }
 
     // ---- capture control (main thread, UI buttons) ----
@@ -296,6 +326,10 @@ class ScanRenderer(
      * Fuses into the existing cloud after resume, brand new after Start.
      */
     fun startCapture() {
+        // After Reset (or first launch) there is no fusion session yet:
+        // create it here so ARMED frames land somewhere. An existing
+        // session is never replaced - Start continues the current cloud.
+        ensureFusionSession()
         captureState = CaptureState.ARMED
     }
 
@@ -310,19 +344,29 @@ class ScanRenderer(
         captureState = CaptureState.ARMED
     }
 
-    /** Returns to the pre-start state; the fused cloud stays exported. */
+    /** Returns to the pre-start state; the fused cloud stays for export. */
     fun stopCapture() {
         captureState = CaptureState.IDLE
         postCaptureState()
+        lastFusedPose = DoubleArray(0)
+        framesSinceFused = 0
     }
 
     /** Current gate state for UI sync after lifecycle changes. */
     fun currentCaptureState(): CaptureState = captureState
 
-    /** Drops the fusion state; the preview clears on the next frame. */
+    /** Drops the fusion state and the preview immediately. */
     fun resetScan() {
         CamlidarCapture.scanReset()
+        // updatePreview() bails out on scanStats() == null, so the old
+        // buffers must be dropped here - otherwise the stale cloud keeps
+        // drawing after Reset.
+        vertexBuffer = null
+        indexBuffer = null
+        indexCount = 0
         lastFrames = -1
+        lastFusedPose = DoubleArray(0)
+        framesSinceFused = 0
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -409,6 +453,9 @@ class ScanRenderer(
             val height = image.height
             val plane = image.planes[0]
             val shortBuffer = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+            // Rows are padded to the row stride: copying width pixels per
+            // row (not width*height blindly) keeps skewed strides honest.
+            val rowStridePixels = plane.rowStride / 2
 
             val intrinsics = frame.camera.textureIntrinsics
             val texDims = intrinsics.imageDimensions
@@ -426,10 +473,28 @@ class ScanRenderer(
             if (depthMeters.size < pixels) {
                 depthMeters = FloatArray(pixels)
             }
-            for (i in 0 until pixels) {
-                // u16 LE millimeters; toInt() keeps 0..65535 non-negative.
-                depthMeters[i] = ArCoreMath.millimetersToMeters(shortBuffer.get(i).toInt()).toFloat()
+            var o = 0
+            for (y in 0 until height) {
+                shortBuffer.position(y * rowStridePixels)
+                for (x in 0 until width) {
+                    // u16 LE millimeters: Short sign-extends on toInt(), so
+                    // mask to the unsigned 16-bit range; 0 stays 0 (missing).
+                    val mm = shortBuffer.get().toInt() and 0xFFFF
+                    depthMeters[o++] = ArCoreMath.millimetersToMeters(mm).toFloat()
+                }
             }
+            shortBuffer.position(0)
+
+            // Keyframe gate (unbounded-growth mitigation): fuse only when
+            // the camera moved far enough since the last fused frame, or
+            // once every N skipped frames as a fallback so a stationary
+            // camera still refines the mesh slowly.
+            if (!poseMovedEnough(corePose) && framesSinceFused < KEYFRAME_MAX_SKIP) {
+                framesSinceFused++
+                return@use
+            }
+            lastFusedPose = corePose.copyOf()
+            framesSinceFused = 0
 
             val header = buildHeader(width, height, k, corePose, image.timestamp)
             val total = Cdf2Codec.frameSize(width, height)
@@ -438,8 +503,34 @@ class ScanRenderer(
             }
             Cdf2Codec.encode(header, depthMeters, pixels, frameBytes)
 
-            CamlidarCapture.scanAddFrame(frameBytes, total)
+            // Surface fusion failures (OOM, cancelled session, bad frame)
+            // instead of silently counting "captured" frames forever.
+            val rc = CamlidarCapture.scanAddFrame(frameBytes, total)
+            if (rc != CamlidarJni.ERR_OK) {
+                postErrorOnce("scan_add_frame_failed:$rc")
+                captureState = CaptureState.IDLE
+                postCaptureState()
+            }
         }
+    }
+
+    // True when the pose (quaternion xyzw + translation xyz) moved beyond
+    // the keyframe thresholds since the previous fused frame. The first
+    // frame after reset always fuses.
+    private fun poseMovedEnough(pose: DoubleArray): Boolean {
+        val prev = lastFusedPose
+        if (prev.size != pose.size) {
+            return true
+        }
+        val dt = prev[3] * pose[3] + prev[0] * pose[0] + prev[1] * pose[1] + prev[2] * pose[2]
+        val angle = 2.0 * kotlin.math.acos(kotlin.math.abs(dt).coerceAtMost(1.0))
+        if (angle >= KEYFRAME_MIN_ROTATION_RAD) {
+            return true
+        }
+        val dx = pose[4] - prev[4]
+        val dy = pose[5] - prev[5]
+        val dz = pose[6] - prev[6]
+        return dx * dx + dy * dy + dz * dz >= KEYFRAME_MIN_TRANSLATION_SQ
     }
 
     // Fixed 128-byte CDF2 header written from Kotlin so the codec stays
@@ -672,6 +763,13 @@ class ScanRenderer(
     companion object {
         // Portrait-locked activity; camera-to-display rotation is fixed.
         private const val rotation0 = 0
+
+        // Keyframe gate: a frame is fused when the camera rotated >= 2 deg
+        // or translated >= 2 cm since the last fused frame; otherwise at
+        // most 30 consecutive frames are skipped before one fuses anyway.
+        private const val KEYFRAME_MIN_ROTATION_RAD = 2.0 * Math.PI / 180.0
+        private const val KEYFRAME_MIN_TRANSLATION_SQ = 0.02 * 0.02
+        private const val KEYFRAME_MAX_SKIP = 30
 
         // Status budget: after this many fresh-session attempts the error
         // stays on screen (with "stopped") and retries stop until a

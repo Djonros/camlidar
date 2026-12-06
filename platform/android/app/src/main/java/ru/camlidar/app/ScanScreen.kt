@@ -24,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,6 +33,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -75,8 +78,13 @@ fun ScanScreen(
     }
 
     // Export flow: write to app cache via JNI (license gate runs natively),
-    // then copy to the user-chosen SAF destination.
+    // then copy to the user-chosen SAF destination. The mesh build + write
+    // runs on Dispatchers.IO: it serializes the whole cloud while holding
+    // the fusion mutex (blocking the GL thread), so it must never run on
+    // the main thread - on a big cloud that is an ANR.
     var pendingExportFile by remember { mutableStateOf<File?>(null) }
+    var exporting by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val saveLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val src = pendingExportFile
@@ -92,6 +100,31 @@ fun ScanScreen(
             status = if (ok) s.scanExportSaved else s.scanExportCopyFailed
             src.delete()
         }
+
+    // Runs scanExport off the main thread; on success launches the SAF
+    // save dialog (which must be created on the main thread anyway).
+    fun exportAsync(format: Int, fileName: String) {
+        if (exporting) {
+            return
+        }
+        exporting = true
+        status = s.scanExportPreparing
+        scope.launch(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, fileName)
+            val rc = CamlidarCapture.scanExport(tmp.absolutePath.toByteArray(Charsets.UTF_8), format)
+            scope.launch(Dispatchers.Main) {
+                exporting = false
+                when (rc) {
+                    CamlidarJni.ERR_OK -> {
+                        pendingExportFile = tmp
+                        saveLauncher.launch(fileName)
+                    }
+                    CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
+                    else -> status = s.scanExportFailed
+                }
+            }
+        }
+    }
 
     val renderer = remember {
         ScanRenderer(
@@ -259,32 +292,16 @@ fun ScanScreen(
         }) {
             Text(text = s.scanReset)
         }
-        OutlinedButton(onClick = {
-            val tmp = File(context.cacheDir, "camlidar-scan.ply")
-            val rc = CamlidarCapture.scanExport(tmp.absolutePath.toByteArray(Charsets.UTF_8), 0)
-            when (rc) {
-                CamlidarJni.ERR_OK -> {
-                    pendingExportFile = tmp
-                    saveLauncher.launch("camlidar-scan.ply")
-                }
-                CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
-                else -> status = s.scanExportFailed
-            }
-        }) {
+        OutlinedButton(
+            onClick = { exportAsync(format = 0, fileName = "camlidar-scan.ply") },
+            enabled = !exporting,
+        ) {
             Text(text = s.scanExportPly)
         }
-        OutlinedButton(onClick = {
-            val tmp = File(context.cacheDir, "camlidar-scan.obj")
-            val rc = CamlidarCapture.scanExport(tmp.absolutePath.toByteArray(Charsets.UTF_8), 1)
-            when (rc) {
-                CamlidarJni.ERR_OK -> {
-                    pendingExportFile = tmp
-                    saveLauncher.launch("camlidar-scan.obj")
-                }
-                CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
-                else -> status = s.scanExportFailed
-            }
-        }) {
+        OutlinedButton(
+            onClick = { exportAsync(format = 1, fileName = "camlidar-scan.obj") },
+            enabled = !exporting,
+        ) {
             Text(text = s.scanExportObj)
         }
         OutlinedButton(onClick = onBack) {

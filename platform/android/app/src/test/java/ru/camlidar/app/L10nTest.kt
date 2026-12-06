@@ -69,6 +69,14 @@ class L10nTest {
     }
 
     @Test
+    fun exportPreparingStringMirrorsInBothLanguages() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        assertTrue(en.scanExportPreparing.contains("export"))
+        assertTrue(ru.scanExportPreparing.contains("экспорт"))
+    }
+
+    @Test
     fun scanControlStringsMirrorInBothLanguages() {
         val en = L10n.strings(L10n.Lang.EN)
         val ru = L10n.strings(L10n.Lang.RU)

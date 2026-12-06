@@ -99,10 +99,11 @@ TEST_CASE("planar depth produces consistent normals pointing at the sensor") {
         // Unit length.
         const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
         CHECK(std::fabs(len - 1.0) < 1e-12);
-        // Constant-depth plane's normal in camera space is exactly (0,0,1).
+        // Constant-depth plane's normal in camera space is exactly (0,0,-1):
+        // toward the camera, matching the winding's geometric normal.
         CHECK(std::fabs(nx) < 1e-12);
         CHECK(std::fabs(ny) < 1e-12);
-        CHECK(nz == 1.0);
+        CHECK(nz == -1.0);
     }
 }
 
@@ -123,19 +124,54 @@ TEST_CASE("pose rotates normals with the points") {
                                              UnprojectOptions{});
     REQUIRE(cloud.is_ok());
 
-    // Interior point (x=1,y=1): camera-space normal (0,0,1) rotated by +90
-    // degrees around X becomes (0,-1,0).
+    // Interior point (x=1,y=1): camera-space normal (0,0,-1) rotated by +90
+    // degrees around X becomes (0,1,0).
     const std::size_t idx = 1 * w + 1;
     bool found = false;
     for (std::size_t i = 0; i < cloud.value().point_count(); ++i) {
         if (cloud.value().pixel_indices[i] == idx) {
             found = true;
             CHECK(std::fabs(cloud.value().normals[i * 3 + 0]) < 1e-12);
-            CHECK(std::fabs(cloud.value().normals[i * 3 + 1] + 1.0) < 1e-12);
+            CHECK(std::fabs(cloud.value().normals[i * 3 + 1] - 1.0) < 1e-12);
             CHECK(std::fabs(cloud.value().normals[i * 3 + 2]) < 1e-12);
         }
     }
     CHECK(found);
+}
+
+TEST_CASE("vertex normals agree with triangle winding") {
+    // The exported mesh lights correctly only when every vertex normal has
+    // a positive dot product with its triangles' winding normal (outward,
+    // toward the sensor). Pin that invariant on a planar frame.
+    const std::uint32_t w = 6;
+    const std::uint32_t h = 6;
+    UnprojectOptions options;
+    options.max_depth_step = 10.0f;
+    const auto cloud = unproject_one(constant_depth(w, h, 2.0f), w, h, options);
+
+    std::vector<std::uint32_t> indices;
+    auto tri = ScreenSpaceMesher::append_triangles(cloud, 0, indices);
+    REQUIRE(tri.is_ok());
+    REQUIRE(indices.size() >= 6);
+
+    // Geometric normal of the first triangle from its winding (right-hand
+    // rule): cross(e1, e2) in camera space (identity pose => world).
+    const std::size_t a = static_cast<std::size_t>(indices[0]) * 3;
+    const std::size_t b = static_cast<std::size_t>(indices[1]) * 3;
+    const std::size_t c = static_cast<std::size_t>(indices[2]) * 3;
+    const Eigen::Vector3d p0(cloud.points[a], cloud.points[a + 1], cloud.points[a + 2]);
+    const Eigen::Vector3d p1(cloud.points[b], cloud.points[b + 1], cloud.points[b + 2]);
+    const Eigen::Vector3d p2(cloud.points[c], cloud.points[c + 1], cloud.points[c + 2]);
+    const Eigen::Vector3d winding = (p1 - p0).cross(p2 - p0).normalized();
+
+    for (int k = 0; k < 3; ++k) {
+        const std::size_t s = static_cast<std::size_t>(indices[k]) * 3;
+        const Eigen::Vector3d n(cloud.normals[s], cloud.normals[s + 1],
+                                cloud.normals[s + 2]);
+        MESSAGE("winding normal: ", winding.transpose(), " vertex normal: ",
+                n.transpose());
+        CHECK(winding.dot(n) > 0.0);
+    }
 }
 
 TEST_CASE("depth discontinuity strips normals and triangles across the step") {
@@ -175,6 +211,40 @@ TEST_CASE("depth discontinuity strips normals and triangles across the step") {
             CHECK(x != 2u);  // no triangle touches the cliff column
         }
     }
+}
+
+TEST_CASE("missing depth neighbours are holes, not discontinuities") {
+    // A 0 (no estimate) neighbour is a hole in the depth map, not a real
+    // depth step: pixels bordering it must keep their cloud membership.
+    const std::uint32_t w = 4;
+    const std::uint32_t h = 3;
+    std::vector<float> depth(static_cast<std::size_t>(w) * h, 2.0f);
+    // Hole column 2: every pixel in it is missing.
+    for (std::uint32_t y = 0; y < h; ++y) {
+        depth[static_cast<std::size_t>(y) * w + 2] = 0.0f;
+    }
+
+    UnprojectOptions options;
+    options.min_depth = 0.3f;  // production config: 0-depth pixels are holes
+    options.max_depth_step = 0.5f;
+    const auto cloud = unproject_one(depth, w, h, options);
+
+    // Column 1 pixels survive next to the hole; column 2 is filtered out
+    // only by its own zero depth.
+    std::size_t col1 = 0;
+    std::size_t col2 = 0;
+    for (std::size_t i = 0; i < cloud.point_count(); ++i) {
+        const std::uint64_t packed = cloud.pixel_xy[i];
+        const std::uint32_t x = static_cast<std::uint32_t>(packed & 0xFFFFFFFFull);
+        if (x == 1) {
+            ++col1;
+        }
+        if (x == 2) {
+            ++col2;
+        }
+    }
+    CHECK(col1 == h);
+    CHECK(col2 == 0);
 }
 
 TEST_CASE("full interior is triangulated exactly as 2 triangles per quad") {
