@@ -37,6 +37,13 @@ object LicenseState {
         }
     }
 
+    /** User-facing import outcome, shared by the screen and the open-intent toast. */
+    fun resultMessage(result: ImportResult): String = when (result) {
+        ImportResult.Ok -> "license installed, export unlocked"
+        ImportResult.Malformed -> "not a Camlidar license file"
+        ImportResult.Rejected -> "license rejected (wrong device, expired, or invalid)"
+    }
+
     /**
      * Re-installs the cached license at app start; the core verifies the
      * signature again, so expiry/suppression happens naturally.

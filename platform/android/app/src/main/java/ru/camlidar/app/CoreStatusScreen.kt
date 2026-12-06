@@ -1,5 +1,11 @@
 package ru.camlidar.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -26,10 +32,12 @@ import java.time.format.DateTimeFormatter
 
 /**
  * Skeleton status screen plus the license section (docs/monetization.md):
- * device code to email the owner, import of the emailed .license file via
- * the system picker (SAF), and the current entitlement state. Capture/scan
- * UI replaces this in the capture increment.
+ * a guided three-step flow - copy the device code, email it to the owner
+ * (mailto with prefilled subject and body), import the emailed .license via
+ * the system picker (SAF) or "Open with". Capture/scan UI replaces this in
+ * the capture increment.
  */
+
 private val ISO_UTC: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
 
@@ -41,11 +49,14 @@ fun CoreStatusScreen(
     licenseVersion: Int,
 ) {
     val context = LocalContext.current
-    var status by remember { mutableStateOf(licenseStatusText()) }
+    val deviceCode = remember { DeviceCode.displayCode(context) }
+    // Keyed on licenseVersion: MainActivity bumps it after an import through
+    // "Open with", so the status line re-reads the core state.
+    var status by remember(licenseVersion) { mutableStateOf(licenseStatusText()) }
     var message by remember { mutableStateOf<String?>(null) }
 
-    // Launches "Open with" on the emailed file; any mime type is accepted
-    // because mail clients often store .license as application/octet-stream.
+    // Launches "Open with"-style picking; any mime type is accepted because
+    // mail clients often store .license as application/octet-stream.
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri == null) {
@@ -58,12 +69,7 @@ fun CoreStatusScreen(
                 message = "cannot read file"
                 return@rememberLauncherForActivityResult
             }
-            message = when (LicenseState.install(context, bytes)) {
-                LicenseState.ImportResult.Ok -> "license installed, export unlocked"
-                LicenseState.ImportResult.Malformed -> "not a Camlidar license file"
-                LicenseState.ImportResult.Rejected ->
-                    "license rejected (wrong device, expired, or invalid)"
-            }
+            message = LicenseState.resultMessage(LicenseState.install(context, bytes))
             status = licenseStatusText()
         }
 
@@ -89,10 +95,55 @@ fun CoreStatusScreen(
             modifier = Modifier.padding(top = 16.dp),
         )
         Text(text = status, style = MaterialTheme.typography.bodyMedium)
-        Text(text = "your device code:", style = MaterialTheme.typography.bodySmall)
-        // Selectable so the buyer can copy it into the email.
-        var code = remember { DeviceCode.displayCode(context) }
-        SelectionContainerBlock(code)
+
+        Text(
+            text = "How to activate:",
+            style = MaterialTheme.typography.titleSmall,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        Text(text = "1. Copy your device code.", style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = "2. Email it to us - the button below opens a ready email.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            text = "3. Open the received .license file here.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+
+        // Selectable so the buyer can also copy it manually.
+        SelectionContainerBlock(deviceCode)
+
+        Button(onClick = {
+            val clipboard =
+                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Camlidar device code", deviceCode))
+            message = "device code copied"
+        }) {
+            Text(text = "Copy device code")
+        }
+        Button(onClick = {
+            val body = LicenseInvite.body(
+                deviceCode = deviceCode,
+                deviceDescription = "${Build.MANUFACTURER} ${Build.MODEL}",
+            )
+            val intent =
+                Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${LicenseInvite.OWNER_EMAIL}")).apply {
+                    putExtra(Intent.EXTRA_SUBJECT, LicenseInvite.SUBJECT)
+                    putExtra(Intent.EXTRA_TEXT, body)
+                }
+            // Package visibility for SENDTO/mailto is declared in the
+            // manifest; without it resolveActivity is always null on 30+.
+            val hasMailApp = intent.resolveActivity(context.packageManager) != null
+            message = if (hasMailApp) {
+                context.startActivity(intent)
+                null
+            } else {
+                "no email app found - email the code to ${LicenseInvite.OWNER_EMAIL}"
+            }
+        }) {
+            Text(text = "Email the code to us…")
+        }
         Button(onClick = {
             picker.launch(arrayOf("*/*"))
         }) {

@@ -29,9 +29,29 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: ru.camlidar.app
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+    # Document type for emailed .license files: Mail/Files show "Open in
+    # Camlidar" and SwiftUI .onOpenURL receives the file (ContentView).
+    # An explicit plist because CFBundleDocumentTypes has no
+    # INFOPLIST_KEY_* equivalent for generated plists.
+    info:
+      path: CamlidarApp/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Camlidar License
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - ru.camlidar.license
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: ru.camlidar.license
+            UTTypeDescription: Camlidar License
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - license
 
   CamlidarKit:
     type: framework

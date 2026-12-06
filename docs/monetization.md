@@ -38,15 +38,31 @@ secret `LICENSE_SIGNING_KEY`; до первой продакшн-подписи 
 Приложение (платформенный инкремент):
 - **Device-код**: экран лицензии показывает сгруппированный код
   (`xxxxxxxx-xxxxxxxx-xxxxxxxx-xxxxxxxx`); Android — SecureRandom +
-  SharedPreferences, iOS — SecRandomCopyBytes + Keychain. Код копируется
-  выделением текста и вставляется в письмо владельцу.
-- **Импорт лицензии**: кнопка «Import license file…» — системный пикер
-  (SAF на Android, fileImporter на iOS); плюс «Открыть в приложении» из
-  почтового клиента (Android VIEW-intent на любом mime, ядро валидирует
-  содержимое). После импорта платформенный слой вызывает
-  `Entitlement::install()`; лицензия кэшируется (Android:
-  SharedPreferences, iOS: Keychain) и реверифицируется при каждом старте —
-  истёкшая лицензия закрывает гейт сама.
+  SharedPreferences, iOS — SecRandomCopyBytes + Keychain.
+- **Пошаговый флоу активации** на экране лицензии («How to activate»):
+  1. **Copy device code** — код в буфер обмена одной кнопкой
+     (Android: ClipboardManager, iOS: UIPasteboard); код остаётся
+     выделяемым для ручного копирования.
+  2. **Email the code to us…** — открывает почтовый клиент с готовым
+     письмом владельцу (`djonros@gmail.com`, тема «Camlidar license
+     request», в теле — код устройства и модель телефона): покупателю
+     остаётся нажать «отправить». Android: ACTION_SENDTO mailto +
+     resolveActivity (visibility через `<queries>`); iOS: mailto URL
+     через URLComponents, canOpenURL (mailto exempt от
+     LSApplicationQueriesSchemes). Без почтового приложения на экране
+     остаётся адрес для ручной отправки.
+  3. **Import license file…** или «Открыть в приложении» из почты:
+     Android — SAF-пикер + VIEW-intent на любом mime, iOS — fileImporter
+     + document type `ru.camlidar.license` (.license, public.data) с
+     `.onOpenURL` (Mail/Files показывают «Open in Camlidar»).
+- **Обратная связь при импорте**: Android показывает toast с результатом
+  («license installed, export unlocked» / «not a Camlidar license file» /
+  «license rejected (wrong device, expired, or invalid)») и обновляет
+  статус на экране; iOS пишет результат в message на экране. После
+  импорта платформенный слой вызывает `Entitlement::install()`;
+  лицензия кэшируется (Android: SharedPreferences, iOS: Keychain) и
+  реверифицируется при каждом старте — истёкшая лицензия закрывает гейт
+  сама.
 - Сообщения об ошибках не различают «нет лицензии» / «подделана» /
   «другое устройство» / «истекла» (docs/monetization.md, единый
   `LicenseRequired`).

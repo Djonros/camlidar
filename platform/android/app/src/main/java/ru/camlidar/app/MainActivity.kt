@@ -2,12 +2,20 @@ package ru.camlidar.app
 
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
+    // Bumped after every license change so CoreStatusScreen re-reads the
+    // core state (imports through "Open with" happen outside its recompose).
+    private var licenseVersion by mutableIntStateOf(1)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Re-verify the cached license; a dropped/expired entitlement closes
@@ -27,7 +35,7 @@ class MainActivity : ComponentActivity() {
                         coreVersion = CamlidarJni.coreVersion(),
                         backendName = CamlidarJni.backendName(),
                         memoryBudgetBytes = budgetBytes,
-                        licenseVersion = 1,
+                        licenseVersion = licenseVersion,
                     )
                 }
             }
@@ -47,6 +55,8 @@ class MainActivity : ComponentActivity() {
         val bytes = runCatching {
             contentResolver.openInputStream(data)?.use { it.readBytes() }
         }.getOrNull() ?: return
-        LicenseState.install(this, bytes)
+        val result = LicenseState.install(this, bytes)
+        Toast.makeText(this, LicenseState.resultMessage(result), Toast.LENGTH_LONG).show()
+        licenseVersion++
     }
 }
