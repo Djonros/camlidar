@@ -2,6 +2,7 @@ package ru.camlidar.app
 
 import android.content.Context
 import android.media.Image
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.os.Handler
@@ -12,6 +13,7 @@ import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
 import com.google.ar.core.exceptions.NotTrackingException
+import com.google.ar.core.exceptions.TextureNotSetException
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
 import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
@@ -75,6 +77,11 @@ class ScanRenderer(
     private var normalHandle = 0
     private var mvpHandle = 0
 
+    // Camera OES texture: ARCore requires setCameraTextureName before the
+    // first update(); without it update() throws TextureNotSetException.
+    private var cameraTextureId = 0
+    private var cameraTextureSession: Session? = null
+
     private val mvpMatrix = FloatArray(16)
 
     /** Creates/resumes the ARCore session and starts the fusion session. */
@@ -126,6 +133,7 @@ class ScanRenderer(
         }
         synchronized(sessionLock) {
             session = s
+            attachCameraTextureLocked()
         }
         try {
             synchronized(sessionLock) {
@@ -151,6 +159,7 @@ class ScanRenderer(
     private fun discardSessionLocked() {
         val old = session
         session = null
+        cameraTextureSession = null
         if (old != null) {
             Thread {
                 try {
@@ -168,6 +177,35 @@ class ScanRenderer(
         indexBuffer = null
         indexCount = 0
         lastFrames = -1
+    }
+
+    // Binds the GL-thread OES texture to the current session before its
+    // first update(). startSession usually runs on the main thread where
+    // there is no GL context: glGenTextures then yields 0 and we bail out,
+    // the next update() throws TextureNotSetException and the GL thread
+    // (onDrawFrame) attaches here with a real context instead.
+    private fun attachCameraTextureLocked() {
+        val s = session ?: return
+        if (cameraTextureId == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            if (ids[0] == 0) {
+                return
+            }
+            cameraTextureId = ids[0]
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR,
+            )
+            GLES20.glTexParameteri(
+                GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR,
+            )
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        }
+        if (cameraTextureSession !== s) {
+            s.setCameraTextureName(cameraTextureId)
+            cameraTextureSession = s
+        }
     }
 
     // Fresh-session retry with backoff: CameraNotAvailable usually means
@@ -235,6 +273,10 @@ class ScanRenderer(
         positionHandle = GLES20.glGetAttribLocation(program, "a_position")
         normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
         mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
+        // A recreated GL context invalidates the old texture id: force the
+        // next attachCameraTextureLocked() to regenerate and re-bind it.
+        cameraTextureId = 0
+        cameraTextureSession = null
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -253,9 +295,20 @@ class ScanRenderer(
                     publishStats(tracking = false)
                     return
                 }
+                attachCameraTextureLocked()
                 s.update()
             }
         } catch (e: Exception) {
+            // TextureNotSetException means update() ran before the camera
+            // texture was attached; the session itself is healthy - attach
+            // on the GL thread and keep the session (the next update()
+            // succeeds without touching the retry budget).
+            if (e is TextureNotSetException) {
+                synchronized(sessionLock) {
+                    attachCameraTextureLocked()
+                }
+                return
+            }
             // Any ARCore failure becomes a status line, never a crash. The
             // broken session is discarded and rebuilt with backoff; until
             // then keep drawing the preview state without it.
