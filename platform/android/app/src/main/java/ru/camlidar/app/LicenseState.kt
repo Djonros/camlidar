@@ -37,11 +37,17 @@ object LicenseState {
         }
     }
 
-    /** User-facing import outcome, shared by the screen and the open-intent toast. */
-    fun resultMessage(result: ImportResult): String = when (result) {
-        ImportResult.Ok -> "license installed, export unlocked"
-        ImportResult.Malformed -> "not a Camlidar license file"
-        ImportResult.Rejected -> "license rejected (wrong device, expired, or invalid)"
+    /**
+     * User-facing import outcome, shared by the screen and the open-intent
+     * toast; the language comes from the stored app choice (L10n).
+     */
+    fun resultMessage(context: android.content.Context, result: ImportResult): String {
+        val s = L10n.strings(L10n.load(context))
+        return when (result) {
+            ImportResult.Ok -> s.licenseInstalled
+            ImportResult.Malformed -> s.notLicenseFile
+            ImportResult.Rejected -> s.licenseRejected
+        }
     }
 
     /**

@@ -55,10 +55,13 @@ fun CoreStatusScreen(
     licenseVersion: Int,
 ) {
     val context = LocalContext.current
+    // App-wide language choice (RU/EN), persisted in app-private prefs.
+    var lang by remember { mutableStateOf(L10n.load(context)) }
+    val s = L10n.strings(lang)
     val deviceCode = remember { DeviceCode.displayCode(context) }
     // Keyed on licenseVersion: MainActivity bumps it after an import through
     // "Open with", so the status line re-reads the core state.
-    var status by remember(licenseVersion) { mutableStateOf(licenseStatusText()) }
+    var status by remember(licenseVersion, lang) { mutableStateOf(licenseStatusText(lang)) }
     var message by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     var updateState by remember {
@@ -76,11 +79,11 @@ fun CoreStatusScreen(
                 context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             }.getOrNull()
             if (bytes == null) {
-                message = "cannot read file"
+                message = s.cannotReadFile
                 return@rememberLauncherForActivityResult
             }
-            message = LicenseState.resultMessage(LicenseState.install(context, bytes))
-            status = licenseStatusText()
+            message = LicenseState.resultMessage(context, LicenseState.install(context, bytes))
+            status = licenseStatusText(lang)
         }
 
     Column(
@@ -92,32 +95,32 @@ fun CoreStatusScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(text = "Camlidar", style = MaterialTheme.typography.headlineMedium)
-        Text(text = "core $coreVersion", style = MaterialTheme.typography.bodyMedium)
-        Text(text = "backend: $backendName", style = MaterialTheme.typography.bodyMedium)
+        Text(text = sub(s.coreLabel, coreVersion), style = MaterialTheme.typography.bodyMedium)
+        Text(text = sub(s.backendLabel, backendName), style = MaterialTheme.typography.bodyMedium)
         Text(
-            text = "memory budget: ${memoryBudgetBytes / (1024L * 1024L)} MiB",
+            text = sub(s.memoryLabel, "${memoryBudgetBytes / (1024L * 1024L)}"),
             style = MaterialTheme.typography.bodyMedium,
         )
 
         Text(
-            text = "License",
+            text = s.licenseTitle,
             style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.padding(top = 16.dp),
         )
         Text(text = status, style = MaterialTheme.typography.bodyMedium)
 
         Text(
-            text = "How to activate:",
+            text = s.howToActivate,
             style = MaterialTheme.typography.titleSmall,
             modifier = Modifier.padding(top = 8.dp),
         )
-        Text(text = "1. Copy your device code.", style = MaterialTheme.typography.bodyMedium)
+        Text(text = s.step1CopyCode, style = MaterialTheme.typography.bodyMedium)
         Text(
-            text = "2. Email it to us - the button below opens a ready email.",
+            text = s.step2Email,
             style = MaterialTheme.typography.bodyMedium,
         )
         Text(
-            text = "3. Open the received .license file here.",
+            text = s.step3Import,
             style = MaterialTheme.typography.bodyMedium,
         )
 
@@ -128,18 +131,19 @@ fun CoreStatusScreen(
             val clipboard =
                 context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Camlidar device code", deviceCode))
-            message = "device code copied"
+            message = s.deviceCodeCopied
         }) {
-            Text(text = "Copy device code")
+            Text(text = s.copyDeviceCode)
         }
         Button(onClick = {
             val body = LicenseInvite.body(
+                lang = lang,
                 deviceCode = deviceCode,
                 deviceDescription = "${Build.MANUFACTURER} ${Build.MODEL}",
             )
             val intent =
                 Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${LicenseInvite.OWNER_EMAIL}")).apply {
-                    putExtra(Intent.EXTRA_SUBJECT, LicenseInvite.SUBJECT)
+                    putExtra(Intent.EXTRA_SUBJECT, LicenseInvite.subject(lang))
                     putExtra(Intent.EXTRA_TEXT, body)
                 }
             // Package visibility for SENDTO/mailto is declared in the
@@ -149,23 +153,23 @@ fun CoreStatusScreen(
                 context.startActivity(intent)
                 null
             } else {
-                "no email app found - email the code to ${LicenseInvite.OWNER_EMAIL}"
+                sub(s.noEmailApp, LicenseInvite.OWNER_EMAIL)
             }
         }) {
-            Text(text = "Email the code to us…")
+            Text(text = s.emailTheCode)
         }
         Button(onClick = {
             picker.launch(arrayOf("*/*"))
         }) {
-            Text(text = "Import license file…")
+            Text(text = s.importLicenseFile)
         }
         OutlinedButton(onClick = {
-            updateState = "checking for updates…"
+            updateState = s.checkingForUpdates
             scope.launch {
-                updateState = checkAndOfferUpdate(context, coreVersion)
+                updateState = checkAndOfferUpdate(context, coreVersion, s)
             }
         }) {
-            Text(text = "Check for updates")
+            Text(text = s.checkForUpdates)
         }
         updateState?.let {
             Text(text = it, style = MaterialTheme.typography.bodySmall)
@@ -173,27 +177,61 @@ fun CoreStatusScreen(
         message?.let {
             Text(text = it, style = MaterialTheme.typography.bodySmall)
         }
+
+        // Language toggle (RU/EN): switching recomposes every L10n string
+        // in place; the choice persists via L10n.save (L10n.kt).
+        Text(
+            text = s.languageLabel,
+            style = MaterialTheme.typography.titleSmall,
+            modifier = Modifier.padding(top = 16.dp),
+        )
+        androidx.compose.foundation.layout.Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            androidx.compose.material3.FilterChip(
+                selected = lang == L10n.Lang.EN,
+                onClick = {
+                    lang = L10n.Lang.EN
+                    L10n.save(context, L10n.Lang.EN)
+                    status = licenseStatusText(lang)
+                },
+                label = { Text("English") },
+            )
+            androidx.compose.material3.FilterChip(
+                selected = lang == L10n.Lang.RU,
+                onClick = {
+                    lang = L10n.Lang.RU
+                    L10n.save(context, L10n.Lang.RU)
+                    status = licenseStatusText(lang)
+                },
+                label = { Text("Русский") },
+            )
+        }
     }
 }
 
 /**
  * One update cycle: query GitHub for the latest release, download the arm64
  * APK when it differs from this build, hand it to the system installer.
- * Returns the user-facing outcome text.
+ * Returns the user-facing outcome text (L10n strings passed in).
  */
-private suspend fun checkAndOfferUpdate(context: Context, currentVersion: String): String =
+private suspend fun checkAndOfferUpdate(
+    context: Context,
+    currentVersion: String,
+    s: L10n.Strings,
+): String =
     withContext(Dispatchers.IO) {
         val update = Updater.latestRelease()
-            ?: return@withContext "update check failed (no network?)"
+            ?: return@withContext s.updateCheckFailed
         if (update.latestTag.removePrefix("v") == currentVersion) {
-            return@withContext "you are on the latest version ($currentVersion)"
+            return@withContext sub(s.latestVersion, currentVersion)
         }
         val apk = File(File(context.cacheDir, "updates"), update.assetName)
         if (!Updater.download(update, apk)) {
-            return@withContext "download failed - try again or get the APK from GitHub"
+            return@withContext s.downloadFailed
         }
         Updater.installPrompt(context, apk)
-        "installing ${update.latestTag} - confirm in the installer"
+        sub(s.installingUpdate, update.latestTag)
     }
 
 @Composable
@@ -201,26 +239,29 @@ private fun SelectionContainerBlock(code: String) {
     androidx.compose.foundation.text.selection.SelectionContainer {
         Text(
             text = code,
-            style = MaterialTheme.typography.bodyLarge,
+            // 35 monospace chars per line: bodyLarge wraps the device code
+            // onto two lines on narrow screens, bodyMedium fits one line.
+            style = MaterialTheme.typography.bodyMedium,
             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
     }
 }
 
-private fun licenseStatusText(): String {
+private fun licenseStatusText(lang: L10n.Lang): String {
+    val s = L10n.strings(lang)
     if (!LicenseState.hasLicense()) {
-        return "no license - export locked"
+        return s.noLicense
     }
     val info = LicenseState.info()
     val product = when (info[1]) {
-        0L -> "one-time"
-        1L -> "subscription"
-        else -> "unknown"
+        0L -> s.productOneTime
+        1L -> s.productSubscription
+        else -> s.productUnknown
     }
     val expiry = if (info[3] == 0L) {
-        "no expiry"
+        s.noExpiry
     } else {
-        "until ${ISO_UTC.format(Instant.ofEpochSecond(info[3]))}"
+        sub(s.untilExpiry, ISO_UTC.format(Instant.ofEpochSecond(info[3])))
     }
-    return "licensed: $product, $expiry"
+    return sub2(s.licensedLine, product, expiry)
 }

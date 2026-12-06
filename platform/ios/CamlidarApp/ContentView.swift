@@ -5,16 +5,22 @@ import UIKit
 
 /// The "email the owner" step of the license flow (docs/monetization.md):
 /// recipient, subject and the ready-made request body the buyer only sends.
+/// Mirrors the Android LicenseInvite: the English subject stays the owner's
+/// mail-filter key, Russian buyers get the Russian subject.
 enum LicenseInvite {
     static let ownerEmail = "djonros@gmail.com"
     static let subject = "Camlidar license request"
+    static let subjectRu = "Запрос лицензии Camlidar"
 
-    static func body(deviceCode: String, deviceDescription: String) -> String {
-        return "Hello,\n\n" +
-            "please send me a Camlidar license.\n\n" +
-            "My device code:\n\(deviceCode)\n\n" +
-            "Device: \(deviceDescription)\n\n" +
-            "Thank you."
+    static func subject(_ lang: L10n.Lang) -> String {
+        switch lang {
+        case .ru: return subjectRu
+        case .en: return subject
+        }
+    }
+
+    static func body(lang: L10n.Lang, deviceCode: String, deviceDescription: String) -> String {
+        return L10n.strings(lang).licenseRequestBody(deviceCode, deviceDescription)
     }
 }
 
@@ -26,51 +32,69 @@ struct ContentView: View {
     @StateObject private var core = StatusModel()
     @StateObject private var licenses = LicenseManager()
     @State private var showingImporter = false
+    // App-wide language choice (RU/EN), persisted in UserDefaults (L10n).
+    @State private var lang: L10n.Lang = L10n.load()
 
     var body: some View {
+        let s = L10n.strings(lang)
         VStack(spacing: 12) {
             Text("Camlidar")
                 .font(.headline)
-            Text("core \(core.version)")
+            Text(L10n.sub(s.coreLabel, core.version))
                 .font(.subheadline)
-            Text("backend: \(core.backendName)")
+            Text(L10n.sub(s.backendLabel, core.backendName))
                 .font(.subheadline)
-            Text("memory budget: \(core.memoryBudgetMB) MiB")
+            Text(L10n.sub(s.memoryLabel, String(core.memoryBudgetMB)))
                 .font(.subheadline)
 
-            Text("License")
+            Text(s.licenseTitle)
                 .font(.title3)
                 .padding(.top, 12)
             Text(licenses.statusText)
                 .font(.subheadline)
 
-            Text("How to activate:")
+            Text(s.howToActivate)
                 .font(.subheadline.weight(.semibold))
                 .padding(.top, 4)
-            Text("1. Copy your device code.")
+            Text(s.step1CopyCode)
                 .font(.subheadline)
-            Text("2. Email it to us - the button below opens a ready email.")
+            Text(s.step2Email)
                 .font(.subheadline)
-            Text("3. Open the received .license file here.")
+            Text(s.step3Import)
                 .font(.subheadline)
 
             Text(licenses.displayCode)
                 .font(.body.monospaced())
                 .textSelection(.enabled)
-            Button("Copy device code") {
+            Button(s.copyDeviceCode) {
                 UIPasteboard.general.string = licenses.displayCode
-                licenses.message = "device code copied"
+                licenses.message = s.deviceCodeCopied
             }
-            Button("Email the code to us…") {
+            Button(s.emailTheCode) {
                 openMailApp()
             }
-            Button("Import license file…") {
+            Button(s.importLicenseFile) {
                 showingImporter = true
             }
             if let message = licenses.message {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            // Language toggle (RU/EN): switching recomposes every L10n
+            // string in place; the choice persists via L10n.save.
+            Text(s.languageLabel)
+                .font(.subheadline.weight(.semibold))
+                .padding(.top, 8)
+            Picker(s.languageLabel, selection: $lang) {
+                Text("English").tag(L10n.Lang.en)
+                Text("Русский").tag(L10n.Lang.ru)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 40)
+            .onChange(of: lang) { newValue in
+                L10n.save(newValue)
             }
         }
         .padding()
@@ -100,7 +124,7 @@ struct ContentView: View {
         if let data = try? Data(contentsOf: url) {
             licenses.message = licenses.importLicense(data: data)
         } else {
-            licenses.message = "cannot read file"
+            licenses.message = L10n.strings(L10n.load()).cannotReadFile
         }
     }
 
@@ -110,11 +134,13 @@ struct ContentView: View {
         var components = URLComponents()
         components.scheme = "mailto"
         components.path = LicenseInvite.ownerEmail
+        let s = L10n.strings(lang)
         components.queryItems = [
-            URLQueryItem(name: "subject", value: LicenseInvite.subject),
+            URLQueryItem(name: "subject", value: LicenseInvite.subject(lang)),
             URLQueryItem(
                 name: "body",
                 value: LicenseInvite.body(
+                    lang: lang,
                     deviceCode: licenses.displayCode,
                     deviceDescription: device
                 )
@@ -125,8 +151,10 @@ struct ContentView: View {
         // false no mail app exists and the buyer needs the raw address.
         guard let url = components.url,
               UIApplication.shared.canOpenURL(url) else {
-            licenses.message = "no email app found - email the code to " +
-                "\(LicenseInvite.ownerEmail)"
+            licenses.message = L10n.sub(
+                s.noEmailApp,
+                LicenseInvite.ownerEmail
+            )
             return
         }
         UIApplication.shared.open(url)

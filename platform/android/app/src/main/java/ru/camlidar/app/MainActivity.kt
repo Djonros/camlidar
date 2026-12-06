@@ -56,7 +56,7 @@ class MainActivity : ComponentActivity() {
             contentResolver.openInputStream(data)?.use { it.readBytes() }
         }.getOrNull() ?: return
         val result = LicenseState.install(this, bytes)
-        Toast.makeText(this, LicenseState.resultMessage(result), Toast.LENGTH_LONG).show()
+        Toast.makeText(this, LicenseState.resultMessage(this, result), Toast.LENGTH_LONG).show()
         licenseVersion++
     }
 }

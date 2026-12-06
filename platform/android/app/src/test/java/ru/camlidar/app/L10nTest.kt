@@ -1,0 +1,48 @@
+package ru.camlidar.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pins the L10n string table completeness: both languages define every
+ * field, the EN texts stay as shipped in 0.1.1 (no accidental rewording),
+ * and the RU mirror uses the Russian wording.
+ */
+class L10nTest {
+    @Test
+    fun englishStringsKeepShippedWording() {
+        val s = L10n.strings(L10n.Lang.EN)
+        assertEquals("no license - export locked", s.noLicense)
+        assertEquals("license installed, export unlocked", s.licenseInstalled)
+        assertEquals("not a Camlidar license file", s.notLicenseFile)
+        assertEquals(
+            "license rejected (wrong device, expired, or invalid)",
+            s.licenseRejected,
+        )
+        assertEquals("Camlidar license request", s.licenseRequestSubject)
+        assertEquals(
+            "Hello,\n\nplease send me a Camlidar license.\n\n",
+            s.licenseRequestBody("CODE", "DEV").substringBefore("My device code"),
+        )
+    }
+
+    @Test
+    fun russianStringsMirrorAllFields() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        assertTrue(ru.noLicense.contains("экспорт закрыт"))
+        assertTrue(ru.licenseInstalled.contains("разблокирован"))
+        assertTrue(ru.licenseRequestSubject.contains("лицензии"))
+        assertTrue(ru.licenseRequestBody("CODE", "DEV").contains("код устройства"))
+        assertEquals(
+            "licensed: one-time, until 2027-01-02",
+            L10n.sub2(en.licensedLine, "one-time", "until 2027-01-02"),
+        )
+        assertEquals(
+            "лицензировано: разовая, до 2027-01-02",
+            L10n.sub2(ru.licensedLine, "разовая", "до 2027-01-02"),
+        )
+        assertEquals("у вас последняя версия (0.1.1)", L10n.sub(ru.latestVersion, "0.1.1"))
+    }
+}

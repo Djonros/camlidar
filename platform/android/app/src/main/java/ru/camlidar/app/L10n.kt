@@ -1,0 +1,169 @@
+package ru.camlidar.app
+
+/**
+ * Two-language support (RU/EN per owner decision): a single table of all
+ * user-facing strings. English is the source language; Russian is the
+ * second. The choice is stored in app-private prefs (key [KEY_LANG],
+ * values "en"/"ru"); the system locale only sets the first-run default.
+ *
+ * Framework-free so JVM unit tests can pin both languages' text.
+ */
+object L10n {
+    enum class Lang(val code: String) { EN("en"), RU("ru") }
+
+    const val PREFS = "app_prefs"
+    const val KEY_LANG = "lang"
+
+    fun load(context: android.content.Context): Lang {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_LANG, null)
+        if (stored != null) {
+            return fromCode(stored)
+        }
+        val sys = java.util.Locale.getDefault().language
+        return if (sys == "ru") Lang.RU else Lang.EN
+    }
+
+    fun save(context: android.content.Context, lang: Lang) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_LANG, lang.code).apply()
+    }
+
+    fun fromCode(code: String): Lang = when (code) {
+        Lang.RU.code -> Lang.RU
+        else -> Lang.EN
+    }
+
+    /**
+     * All user-facing strings, one field per message; EN and RU are both
+     * complete. Placeholder-bearing fields keep the literal "%s" marker;
+     * callers substitute with [sub].
+     */
+    data class Strings(
+        val languageLabel: String,
+        val coreLabel: String,
+        val backendLabel: String,
+        val memoryLabel: String,
+        val licenseTitle: String,
+        val noLicense: String,
+        val licensedLine: String,
+        val productOneTime: String,
+        val productSubscription: String,
+        val productUnknown: String,
+        val noExpiry: String,
+        val untilExpiry: String,
+        val howToActivate: String,
+        val step1CopyCode: String,
+        val step2Email: String,
+        val step3Import: String,
+        val copyDeviceCode: String,
+        val deviceCodeCopied: String,
+        val emailTheCode: String,
+        val noEmailApp: String,
+        val importLicenseFile: String,
+        val checkForUpdates: String,
+        val checkingForUpdates: String,
+        val latestVersion: String,
+        val updateCheckFailed: String,
+        val downloadFailed: String,
+        val installingUpdate: String,
+        val cannotReadFile: String,
+        val licenseInstalled: String,
+        val notLicenseFile: String,
+        val licenseRejected: String,
+        val licenseRequestSubject: String,
+        val licenseRequestBody: (deviceCode: String, deviceDescription: String) -> String,
+    )
+
+    fun strings(lang: Lang): Strings = when (lang) {
+        Lang.RU -> Strings(
+            languageLabel = "Язык",
+            coreLabel = "ядро %s",
+            backendLabel = "бэкенд: %s",
+            memoryLabel = "память: %s МиБ",
+            licenseTitle = "Лицензия",
+            noLicense = "лицензии нет — экспорт закрыт",
+            licensedLine = "лицензировано: %s, %s",
+            productOneTime = "разовая",
+            productSubscription = "подписка",
+            productUnknown = "неизвестно",
+            noExpiry = "без срока",
+            untilExpiry = "до %s",
+            howToActivate = "Как активировать:",
+            step1CopyCode = "1. Скопируйте код устройства.",
+            step2Email = "2. Отправьте его нам — кнопка ниже открывает готовое письмо.",
+            step3Import = "3. Откройте полученный файл .license здесь.",
+            copyDeviceCode = "Копировать код устройства",
+            deviceCodeCopied = "код устройства скопирован",
+            emailTheCode = "Отправить код письмом…",
+            noEmailApp = "почтовое приложение не найдено — отправьте код на %s",
+            importLicenseFile = "Импортировать файл лицензии…",
+            checkForUpdates = "Проверить обновления",
+            checkingForUpdates = "проверяем обновления…",
+            latestVersion = "у вас последняя версия (%s)",
+            updateCheckFailed = "проверка обновлений не удалась (нет сети?)",
+            downloadFailed = "загрузка не удалась — повторите или скачайте APK с GitHub",
+            installingUpdate = "устанавливается %s — подтвердите в установщике",
+            cannotReadFile = "не удалось прочитать файл",
+            licenseInstalled = "лицензия установлена, экспорт разблокирован",
+            notLicenseFile = "это не файл лицензии Camlidar",
+            licenseRejected = "лицензия отклонена (другое устройство, истёк срок или недействительна)",
+            licenseRequestSubject = "Запрос лицензии Camlidar",
+            licenseRequestBody = { deviceCode, deviceDescription ->
+                "Здравствуйте!\n\n" +
+                    "прошу выслать мне лицензию Camlidar.\n\n" +
+                    "Мой код устройства:\n$deviceCode\n\n" +
+                    "Устройство: $deviceDescription\n\n" +
+                    "Спасибо."
+            },
+        )
+        Lang.EN -> Strings(
+            languageLabel = "Language",
+            coreLabel = "core %s",
+            backendLabel = "backend: %s",
+            memoryLabel = "memory budget: %s MiB",
+            licenseTitle = "License",
+            noLicense = "no license - export locked",
+            licensedLine = "licensed: %s, %s",
+            productOneTime = "one-time",
+            productSubscription = "subscription",
+            productUnknown = "unknown",
+            noExpiry = "no expiry",
+            untilExpiry = "until %s",
+            howToActivate = "How to activate:",
+            step1CopyCode = "1. Copy your device code.",
+            step2Email = "2. Email it to us - the button below opens a ready email.",
+            step3Import = "3. Open the received .license file here.",
+            copyDeviceCode = "Copy device code",
+            deviceCodeCopied = "device code copied",
+            emailTheCode = "Email the code to us…",
+            noEmailApp = "no email app found - email the code to %s",
+            importLicenseFile = "Import license file…",
+            checkForUpdates = "Check for updates",
+            checkingForUpdates = "checking for updates…",
+            latestVersion = "you are on the latest version (%s)",
+            updateCheckFailed = "update check failed (no network?)",
+            downloadFailed = "download failed - try again or get the APK from GitHub",
+            installingUpdate = "installing %s - confirm in the installer",
+            cannotReadFile = "cannot read file",
+            licenseInstalled = "license installed, export unlocked",
+            notLicenseFile = "not a Camlidar license file",
+            licenseRejected = "license rejected (wrong device, expired, or invalid)",
+            licenseRequestSubject = "Camlidar license request",
+            licenseRequestBody = { deviceCode, deviceDescription ->
+                "Hello,\n\n" +
+                    "please send me a Camlidar license.\n\n" +
+                    "My device code:\n$deviceCode\n\n" +
+                    "Device: $deviceDescription\n\n" +
+                    "Thank you."
+            },
+        )
+    }
+
+    /** First "%s" placeholder substitution, left-to-right. */
+    fun sub(template: String, arg: String): String = template.replaceFirst("%s", arg)
+
+    /** Two sequential "%s" substitutions, left-to-right. */
+    fun sub2(template: String, arg1: String, arg2: String): String =
+        template.replaceFirst("%s", arg1).replaceFirst("%s", arg2)
+}

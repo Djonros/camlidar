@@ -18,17 +18,19 @@ public final class LicenseManager: ObservableObject {
         return CamlidarLicense.displayCode()
     }
 
-    /// Imports emailed .license bytes; returns a user-facing message.
+    /// Imports emailed .license bytes; returns a user-facing message in the
+    /// stored app language (L10n.load).
     public func importLicense(data: Data) -> String {
         let rc = CamlidarLicense.installWireBytes(data)
         let message: String
+        let s = L10n.strings(L10n.load())
         switch rc {
         case 0:
-            message = "license installed, export unlocked"
+            message = s.licenseInstalled
         case 1:
-            message = "not a Camlidar license file"
+            message = s.notLicenseFile
         default:
-            message = "license rejected (wrong device, expired, or invalid)"
+            message = s.licenseRejected
         }
         refreshStatus()
         return message
@@ -44,20 +46,21 @@ public final class LicenseManager: ObservableObject {
     }
 
     private func refreshStatus() {
+        let s = L10n.strings(L10n.load())
         if !CamlidarLicense.hasLicense() {
-            statusText = "no license - export locked"
+            statusText = s.noLicense
             return
         }
         let info = CamlidarLicense.info()
         let product: String
         switch info[1].intValue {
-        case 0: product = "one-time"
-        case 1: product = "subscription"
-        default: product = "unknown"
+        case 0: product = s.productOneTime
+        case 1: product = s.productSubscription
+        default: product = s.productUnknown
         }
         let expiry: String
         if info[3].int64Value == 0 {
-            expiry = "no expiry"
+            expiry = s.noExpiry
         } else {
             let date = Date(timeIntervalSince1970: info[3].doubleValue)
             let formatter = DateFormatter()
@@ -65,8 +68,8 @@ public final class LicenseManager: ObservableObject {
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(secondsFromGMT: 0)
             formatter.dateFormat = "yyyy-MM-dd"
-            expiry = "until \(formatter.string(from: date))"
+            expiry = L10n.sub(s.untilExpiry, formatter.string(from: date))
         }
-        statusText = "licensed: \(product), \(expiry)"
+        statusText = L10n.sub2(s.licensedLine, product, expiry)
     }
 }

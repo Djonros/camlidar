@@ -1,4 +1,4 @@
-# Camlidar license issuing (docs/monetization.md).
+﻿# Выпуск лицензий Camlidar (docs/monetization.md).
 #
 # Two modes:
 #   1) Interactive wizard (no arguments): asks for the license type, the
@@ -27,19 +27,19 @@ $interactive = $args.Count -eq 0
 function Fail($message) {
     Write-Host "error: $message"
     if ($interactive) {
-        Read-Host 'Press Enter to close' | Out-Null
+        Read-Host 'Нажмите Enter, чтобы закрыть' | Out-Null
     }
     exit 2
 }
 
 if (-not (Test-Path $tool)) {
-    Fail "license-tool.exe not found: $tool; build it first: cmake --build build\win-x64 --target license-tool"
+    Fail "license-tool.exe не найден: $tool; сначала соберите: cmake --build build\win-x64 --target license-tool"
 }
 if (-not (Test-Path $pub)) {
-    Fail "public key not found: $pub"
+    Fail "публичный ключ не найден: $pub"
 }
 if (-not (Test-Path $priv)) {
-    Fail "private key not found: $priv (expected next to make-license.bat; never commit it)"
+    Fail "приватный ключ не найден: $priv (ожидается рядом с make-license.bat; никогда не коммитить)"
 }
 
 # "xxxxxxxx-xxxxxxxx-xxxxxxxx-xxxxxxxx" or raw hex; dashes, colons and
@@ -68,7 +68,7 @@ function ConvertTo-Unix([string]$value, [string]$what) {
             [ref]$parsed)) {
         return [string][int](([DateTimeOffset]$parsed).ToUnixTimeSeconds())
     }
-    Fail "$what must be unix seconds, YYYY-MM-DD, now or none; got '$value'"
+    Fail "$what должно быть unix-секунды, YYYY-MM-DD, now или none; получено '$value'"
 }
 
 function Issue([string]$product, [string]$device, [string]$issued, [string]$expiry,
@@ -84,53 +84,53 @@ function Issue([string]$product, [string]$device, [string]$issued, [string]$expi
     & $tool issue $product $device $issuedUnix $expiryUnix $pub $priv $outFile
     $rc = $LASTEXITCODE
     if ($rc -ne 0) {
-        Write-Host "license issuing failed, exit code $rc"
+        Write-Host "не удалось создать лицензию, код выхода $rc"
         if ($interactive) {
-            Read-Host 'Press Enter to close' | Out-Null
+            Read-Host 'Нажмите Enter, чтобы закрыть' | Out-Null
         }
         exit $rc
     }
     Write-Host ''
-    Write-Host "Done. Email the file to the buyer: $outFile"
+    Write-Host "Готово. Отправьте файл покупателю: $outFile"
 }
 
 if (-not $interactive) {
     if ($args.Count -ne 5) {
         Write-Host "usage: make-license <onetime|subscription> <device-code|none> <issued|none> <expiry|none> <out-file>"
-        Write-Host '   or run without arguments for the interactive wizard.'
+        Write-Host '   или запустите без аргументов для интерактивного мастера.'
         exit 2
     }
     $device = if ($args[1] -eq 'none') { 'none' } else { (Normalize-Device $args[1]) }
     if (-not $device) {
-        Fail "device code must be 32 hex chars (dashes/colons/spaces allowed); got '$($args[1])'"
+        Fail "код устройства должен быть 32 hex-символа (дефисы/двоеточия/пробелы допустимы); получено '$($args[1])'"
     }
     Issue $args[0] $device $args[2] $args[3] $args[4]
     exit 0
 }
 
 # ---------------- interactive wizard ----------------
-Write-Host 'Camlidar license wizard'
+Write-Host 'Мастер лицензий Camlidar'
 Write-Host '======================='
 Write-Host ''
 
 $product = 'onetime'
-$reply = Read-Host 'License type: 1) one-time  2) subscription  [1]'
+$reply = Read-Host 'Тип лицензии: 1) разовая  2) подписка  [1]'
 if ($reply.Trim() -eq '2') { $product = 'subscription' }
 
 $device = $null
 while (-not $device) {
-    $raw = Read-Host "Buyer's device code from the email (32 hex chars)"
+    $raw = Read-Host "Код устройства покупателя из письма (32 hex-символа)"
     if (-not $raw) { continue }
     $device = Normalize-Device $raw
     if (-not $device) {
-        Write-Host "  not a valid device code: 32 hex chars expected, got '$raw'"
+        Write-Host "  это не код устройства: нужно 32 hex-символа, получено '$raw'"
     }
 }
 
 $expiry = 'none'
 if ($product -eq 'subscription') {
     $default = (Get-Date (Get-Date).ToUniversalTime()).AddYears(1).ToString('yyyy-MM-dd')
-    $raw = Read-Host "Expiry date YYYY-MM-DD UTC (empty = $default)"
+    $raw = Read-Host "Срок действия YYYY-MM-DD UTC (пусто = $default)"
     $expiry = if ($raw) { $raw.Trim() } else { $default }
 }
 
@@ -138,8 +138,8 @@ $devShort = ($device -replace '[-:\s]', '').Substring(0, 8)
 $stamp = Get-Date (Get-Date).ToUniversalTime() -UFormat '%Y%m%d-%H%M'
 $licensesDir = Join-Path $scriptDir 'licenses'
 $defaultOut = Join-Path $licensesDir "camlidar-$devShort-$stamp.license"
-$raw = Read-Host "Output file (empty = $defaultOut)"
+$raw = Read-Host "Файл результата (пусто = $defaultOut)"
 $outFile = if ($raw) { $raw.Trim() } else { $defaultOut }
 
 Issue $product $device 'now' $expiry $outFile
-Read-Host 'Press Enter to close' | Out-Null
+Read-Host 'Нажмите Enter, чтобы закрыть' | Out-Null
