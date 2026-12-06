@@ -25,6 +25,13 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
+ * Capture control surfaced to the UI: IDLE waits for Start, ARMED waits
+ * for active tracking (start-on-aim), CAPTURING feeds the fusion stage,
+ * PAUSED stops feeding frames but keeps the accumulated cloud.
+ */
+enum class CaptureState { IDLE, ARMED, CAPTURING, PAUSED }
+
+/**
  * ARCore capture loop (docs/architecture.md, capture increment) plus the
  * free 3D point-cloud preview.
  *
@@ -35,7 +42,14 @@ import javax.microedition.khronos.opengles.GL10
  */
 class ScanRenderer(
     private val context: Context,
-    private val onStats: (frames: Long, points: Long, triangles: Long, tracking: Boolean) -> Unit,
+    private val onStats: (
+        frames: Long,
+        points: Long,
+        triangles: Long,
+        tracking: Boolean,
+        capturing: Boolean,
+    ) -> Unit,
+    private val onCaptureState: (state: CaptureState) -> Unit,
     private val onError: (message: String) -> Unit,
 ) : GLSurfaceView.Renderer {
 
@@ -60,6 +74,13 @@ class ScanRenderer(
     // Compose state must only be written on the main thread; the GL thread
     // posts through this handler.
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Capture gate: the fusion stage only receives frames in CAPTURING.
+    // Written from the main thread (UI buttons); read on the GL thread, so
+    // it is volatile. Set before CamlidarCapture.scanStart so a frame
+    // raced through captureFrame never lands in a session the user
+    // already stopped.
+    @Volatile private var captureState: CaptureState = CaptureState.IDLE
 
     // Capture-side reusable buffers (GL thread only).
     private var depthMeters: FloatArray = FloatArray(0)
@@ -149,6 +170,10 @@ class ScanRenderer(
         }
         retryAttempts = 0
         lastPostedError = null
+        // A rebuilt session starts closed: the user presses Start again
+        // instead of capture silently resuming mid-failure.
+        captureState = CaptureState.IDLE
+        postCaptureState()
         CamlidarCapture.scanStart(RamInfo.totalBytes(context))
     }
 
@@ -172,6 +197,8 @@ class ScanRenderer(
                 }
             }.start()
         }
+        captureState = CaptureState.IDLE
+        postCaptureState()
         CamlidarCapture.scanStop()
         vertexBuffer = null
         indexBuffer = null
@@ -261,6 +288,37 @@ class ScanRenderer(
         CamlidarCapture.scanStop()
     }
 
+    // ---- capture control (main thread, UI buttons) ----
+
+    /**
+     * Start capturing on the next tracked frame; if tracking is already
+     * active the GL thread flips to CAPTURING on its very next update().
+     * Fuses into the existing cloud after resume, brand new after Start.
+     */
+    fun startCapture() {
+        captureState = CaptureState.ARMED
+    }
+
+    /** Stops feeding frames; the accumulated cloud is kept for export. */
+    fun pauseCapture() {
+        captureState = CaptureState.PAUSED
+        postCaptureState()
+    }
+
+    /** Same as startCapture but labelled as a resume in the UI. */
+    fun resumeCapture() {
+        captureState = CaptureState.ARMED
+    }
+
+    /** Returns to the pre-start state; the fused cloud stays exported. */
+    fun stopCapture() {
+        captureState = CaptureState.IDLE
+        postCaptureState()
+    }
+
+    /** Current gate state for UI sync after lifecycle changes. */
+    fun currentCaptureState(): CaptureState = captureState
+
     /** Drops the fusion state; the preview clears on the next frame. */
     fun resetScan() {
         CamlidarCapture.scanReset()
@@ -292,7 +350,7 @@ class ScanRenderer(
         val frame: Frame = try {
             synchronized(sessionLock) {
                 val s = session ?: run {
-                    publishStats(tracking = false)
+                    publishStats(tracking = false, capturing = false)
                     return
                 }
                 attachCameraTextureLocked()
@@ -323,7 +381,14 @@ class ScanRenderer(
         val camera = frame.camera
         val tracking = camera.trackingState == TrackingState.TRACKING
 
-        if (tracking) {
+        // Start-on-aim: ARMED flips to CAPTURING on the first tracked
+        // frame; the flip is posted so the UI button row follows.
+        if (tracking && captureState == CaptureState.ARMED) {
+            captureState = CaptureState.CAPTURING
+            postCaptureState()
+        }
+
+        if (tracking && captureState == CaptureState.CAPTURING) {
             try {
                 captureFrame(frame)
             } catch (e: NotTrackingException) {
@@ -331,7 +396,7 @@ class ScanRenderer(
             }
         }
         updatePreview()
-        publishStats(tracking = tracking)
+        publishStats(tracking = tracking, capturing = captureState == CaptureState.CAPTURING)
         drawCloud()
     }
 
@@ -459,16 +524,29 @@ class ScanRenderer(
         indexCount = maxIndices
     }
 
-    private fun publishStats(tracking: Boolean) {
+    private fun publishStats(tracking: Boolean, capturing: Boolean) {
         val stats = CamlidarCapture.scanStats()
         if (stats != null) {
-            postStats(stats[0], stats[1], stats[2], tracking)
+            postStats(stats[0], stats[1], stats[2], tracking, capturing)
+        } else {
+            postStats(0, 0, 0, tracking, capturing)
         }
     }
 
     /** GL-thread -> main-thread marshalling for Compose state writes. */
-    private fun postStats(frames: Long, points: Long, triangles: Long, tracking: Boolean) {
-        mainHandler.post { onStats(frames, points, triangles, tracking) }
+    private fun postStats(
+        frames: Long,
+        points: Long,
+        triangles: Long,
+        tracking: Boolean,
+        capturing: Boolean,
+    ) {
+        mainHandler.post { onStats(frames, points, triangles, tracking, capturing) }
+    }
+
+    private fun postCaptureState() {
+        val state = captureState
+        mainHandler.post { onCaptureState(state) }
     }
 
     // GL-thread -> main-thread, deduped: the render loop would otherwise

@@ -9,11 +9,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.weight
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +61,7 @@ fun ScanScreen(
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
     var tracking by remember { mutableStateOf(false) }
+    var captureState by remember { mutableStateOf(CaptureState.IDLE) }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -93,11 +97,15 @@ fun ScanScreen(
     val renderer = remember {
         ScanRenderer(
             context = context,
-            onStats = { f, p, t, tr ->
+            onStats = { f, p, t, tr, _ ->
                 frames = f
                 points = p
                 triangles = t
                 tracking = tr
+            },
+            onCaptureState = { state ->
+                captureState = state
+                if (state == CaptureState.CAPTURING) status = null
             },
             onError = { code -> status = code },
         )
@@ -151,9 +159,9 @@ fun ScanScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(text = s.scanTitle, style = androidx.compose.material3.MaterialTheme.typography.headlineSmall)
+        Text(text = s.scanTitle, style = MaterialTheme.typography.headlineSmall)
         if (!cameraGranted) {
-            Text(text = s.scanCameraNeeded, style = androidx.compose.material3.MaterialTheme.typography.bodyMedium)
+            Text(text = s.scanCameraNeeded, style = MaterialTheme.typography.bodyMedium)
             Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
                 Text(text = s.scanGrantCamera)
             }
@@ -168,17 +176,85 @@ fun ScanScreen(
                     factory = { glView },
                 )
             }
-            Text(
-                text = if (tracking) s.scanTrackingOk else s.scanTrackingLost,
-                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-            )
+            when (captureState) {
+                CaptureState.IDLE -> Text(
+                    text = s.scanHintIdle,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                CaptureState.ARMED -> Text(
+                    text = s.scanHintArmed,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                CaptureState.CAPTURING -> Text(
+                    text = if (tracking) s.scanTrackingOk else s.scanTrackingLost,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                CaptureState.PAUSED -> Text(
+                    text = s.scanHintPaused,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             Text(
                 text = L10n.sub3(s.scanStatsLine, "$frames", "$points", "$triangles"),
-                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall,
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (captureState) {
+                    CaptureState.IDLE -> {
+                        Button(
+                            onClick = { renderer.startCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanStart)
+                        }
+                    }
+                    CaptureState.ARMED -> {
+                        OutlinedButton(
+                            onClick = { renderer.stopCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanCancel)
+                        }
+                    }
+                    CaptureState.CAPTURING -> {
+                        Button(
+                            onClick = { renderer.pauseCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanPause)
+                        }
+                        OutlinedButton(
+                            onClick = { renderer.stopCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanStop)
+                        }
+                    }
+                    CaptureState.PAUSED -> {
+                        Button(
+                            onClick = { renderer.resumeCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanResume)
+                        }
+                        OutlinedButton(
+                            onClick = { renderer.stopCapture() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(text = s.scanStop)
+                        }
+                    }
+                }
+            }
         }
 
+        // Export/reset act on the fused cloud in every capture state.
         OutlinedButton(onClick = {
+            renderer.stopCapture()
             renderer.resetScan()
             status = null
         }) {
@@ -216,7 +292,7 @@ fun ScanScreen(
             Text(text = s.scanBack)
         }
         status?.let {
-            Text(text = it, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+            Text(text = it, style = MaterialTheme.typography.bodySmall)
         }
     }
 }

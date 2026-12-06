@@ -67,4 +67,24 @@ class L10nTest {
             L10n.sub3(ru.scanStatsLine, "12", "3456", "789"),
         )
     }
+
+    @Test
+    fun scanControlStringsMirrorInBothLanguages() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        assertEquals("Start", en.scanStart)
+        assertEquals("Начать", ru.scanStart)
+        assertEquals("Pause", en.scanPause)
+        assertEquals("Пауза", ru.scanPause)
+        assertEquals("Resume", en.scanResume)
+        assertEquals("Продолжить", ru.scanResume)
+        assertEquals("Stop", en.scanStop)
+        assertEquals("Стоп", ru.scanStop)
+        assertTrue(en.scanHintArmed.contains("aim"))
+        assertTrue(ru.scanHintArmed.contains("навед"))
+        assertTrue(en.scanHintIdle.contains("Start"))
+        assertTrue(ru.scanHintIdle.contains("Начать"))
+        assertTrue(en.scanHintPaused.contains("paused"))
+        assertTrue(ru.scanHintPaused.contains("пауза"))
+    }
 }
