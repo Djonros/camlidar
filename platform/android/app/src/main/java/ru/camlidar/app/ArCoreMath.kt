@@ -1,8 +1,5 @@
 package ru.camlidar.app
 
-import kotlin.math.PI
-import kotlin.math.sqrt
-
 /**
  * Pure ARCore -> core conversion math (docs/architecture.md, capture
  * increment). Framework-free so JVM unit tests can pin every constant and
@@ -21,14 +18,17 @@ object ArCoreMath {
     /** Depth image millimeters per meter unit scale. */
     const val MM_PER_METER = 1000.0
 
-    /** Flip quaternion (x, y, z, w): 180 deg about X = (sin45, 0, 0, cos45). */
-    const val FLIP_QX: Double = 1.0 / sqrt(2.0)
+    /**
+     * Flip quaternion (x, y, z, w): 180 deg about X = (sin45, 0, 0, cos45),
+     * s = 1/sqrt(2) spelled as literals (const val needs a constant).
+     */
+    const val FLIP_QX: Double = 0.7071067811865476
     const val FLIP_QY = 0.0
     const val FLIP_QZ = 0.0
-    const val FLIP_QW: Double = 1.0 / sqrt(2.0)
+    const val FLIP_QW: Double = 0.7071067811865476
 
     /** Half turn about X in radians (documented for the flip derivation). */
-    const val FLIP_ANGLE_RAD: Double = PI
+    const val FLIP_ANGLE_RAD: Double = Math.PI
 
     /** Millimeters (u16, 0 = missing) to meters; 0 stays 0 (missing pixel). */
     fun millimetersToMeters(millimeters: Int): Double =

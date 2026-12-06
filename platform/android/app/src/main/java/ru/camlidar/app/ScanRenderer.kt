@@ -174,7 +174,8 @@ class ScanRenderer(
                 depthMeters = FloatArray(pixels)
             }
             for (i in 0 until pixels) {
-                depthMeters[i] = ArCoreMath.millimetersToMeters(shortBuffer.get(i)).toFloat()
+                // u16 LE millimeters; toInt() keeps 0..65535 non-negative.
+                depthMeters[i] = ArCoreMath.millimetersToMeters(shortBuffer.get(i).toInt()).toFloat()
             }
 
             val header = buildHeader(width, height, k, corePose, image.timestamp)
@@ -249,7 +250,7 @@ class ScanRenderer(
 
         val indices = CamlidarCapture.scanMeshIndices()
         val n = indices?.size ?: 0
-        if (n > 0) {
+        if (n > 0 && indices != null) {
             val ib = indexBuffer
             if (ib == null || ib.capacity() < n * 2) {
                 indexBuffer =
@@ -276,7 +277,6 @@ class ScanRenderer(
     private fun drawCloud() {
         val vb = vertexBuffer ?: return
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
-        GLES20.glEnable(GLES20.GL_PROGRAM_POINT_SIZE)
         GLES20.glUseProgram(program)
 
         GLES20.glVertexAttribPointer(positionHandle, 3, GLES20.GL_FLOAT, false, 24, vb)
