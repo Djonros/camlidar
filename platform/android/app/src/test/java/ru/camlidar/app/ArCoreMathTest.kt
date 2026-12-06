@@ -81,14 +81,14 @@ class ArCoreMathTest {
     @Test
     fun flipComposesOnTopOfArbitraryRotation() {
         // 90 deg about Z in ARCore space: q_ar = (0, 0, sin45, cos45).
-        // Verify the compose numerically against an inline Hamilton-product
-        // reference (same formula as the implementation pins the order
-        // q_ar * q_flip, not an accidental swap).
-        val s = 1.0 / Math.sqrt(2.0)
+        // The reference repeats the implementation's Float inputs (the
+        // caller passes ARCore float arrays) and Hamilton-product math, so
+        // it pins the compose order q_ar * q_flip exactly.
+        val sf = (1.0 / Math.sqrt(2.0)).toFloat()
         val ax = 0.0
         val ay = 0.0
-        val az = s
-        val aw = s
+        val az = sf.toDouble()
+        val aw = sf.toDouble()
         val bx = ArCoreMath.FLIP_QX
         val by = 0.0
         val bz = 0.0
@@ -99,7 +99,7 @@ class ArCoreMathTest {
             aw * bz + ax * by - ay * bx + az * bw,
             aw * bw - ax * bx - ay * by - az * bz,
         )
-        val p = ArCoreMath.corePose(0f, 0f, s.toFloat(), s.toFloat(), 0f, 0f, 0f)
+        val p = ArCoreMath.corePose(0f, 0f, sf, sf, 0f, 0f, 0f)
         assertEquals(expect[0], p[0], 1e-12)
         assertEquals(expect[1], p[1], 1e-12)
         assertEquals(expect[2], p[2], 1e-12)
