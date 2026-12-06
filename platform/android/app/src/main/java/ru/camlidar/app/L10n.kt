@@ -1,5 +1,7 @@
 package ru.camlidar.app
 
+import android.content.Context
+
 /**
  * Two-language support (RU/EN per owner decision): a single table of all
  * user-facing strings. English is the source language; Russian is the

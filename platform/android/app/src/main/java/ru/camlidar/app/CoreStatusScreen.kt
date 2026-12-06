@@ -35,6 +35,8 @@ import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ru.camlidar.app.L10n.sub
+import ru.camlidar.app.L10n.sub2
 
 /**
  * Skeleton status screen plus the license section (docs/monetization.md):
