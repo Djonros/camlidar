@@ -51,6 +51,12 @@ class ScanRenderer(
     @Volatile private var retryAttempts: Int = 0
     private val retryRunnable = Runnable { startSession() }
 
+    // Status budget: after this many fresh-session attempts the error stays
+    // on screen (with "stopped") and retries stop until a lifecycle change.
+    companion object {
+        const val MAX_RETRY_ATTEMPTS = 6
+    }
+
     // Dedupe error posts: the GL thread would otherwise re-post the same
     // code every frame until the retry lands.
     @Volatile private var lastPostedError: String? = null
@@ -92,8 +98,8 @@ class ScanRenderer(
                 session?.resume()
             } catch (e: Exception) {
                 discardSessionLocked()
-                postErrorOnce(errorCode(e))
                 scheduleRetry()
+                postErrorOnce(failureCode(e, "resume"))
             }
         }
     }
@@ -120,8 +126,8 @@ class ScanRenderer(
             }
             fresh
         } catch (e: Exception) {
-            postErrorOnce(errorCode(e))
             scheduleRetry()
+            postErrorOnce(failureCode(e, "create"))
             return
         }
         synchronized(sessionLock) {
@@ -135,8 +141,8 @@ class ScanRenderer(
             synchronized(sessionLock) {
                 discardSessionLocked()
             }
-            postErrorOnce(errorCode(e))
             scheduleRetry()
+            postErrorOnce(failureCode(e, "resume"))
             return
         }
         retryAttempts = 0
@@ -175,7 +181,7 @@ class ScanRenderer(
     // with a brand-new session recovers without user action.
     private fun scheduleRetry() {
         retryAttempts++
-        if (retryAttempts > 6) {
+        if (retryAttempts > MAX_RETRY_ATTEMPTS) {
             return
         }
         val delayMs = 500L * (1L shl (retryAttempts - 1))
@@ -193,6 +199,23 @@ class ScanRenderer(
         is CameraNotAvailableException -> "camera_unavailable"
         is SecurityException -> "camera_permission_rejected"
         else -> "arcore_session_failed:" + e.javaClass.simpleName
+    }
+
+    // Status-line code annotated with the failing lifecycle stage and the
+    // retry attempt counter, e.g. "camera_unavailable@resume retry=6/6" or
+    // "camera_unavailable@resume retry=7 stopped" once the budget is gone.
+    // The stage separates "ARCore cannot even build the session" (@create)
+    // from "the camera is held elsewhere or the HAL refuses us" (@resume,
+    // @update); "stopped" marks the exhausted retry budget. Callers run
+    // scheduleRetry() BEFORE posting so the counter includes this attempt.
+    private fun failureCode(e: Exception, stage: String): String {
+        val attempt = retryAttempts
+        val suffix = if (attempt > MAX_RETRY_ATTEMPTS) {
+            "retry=$attempt stopped"
+        } else {
+            "retry=$attempt/$MAX_RETRY_ATTEMPTS"
+        }
+        return errorCode(e) + "@" + stage + " " + suffix
     }
 
     fun pauseSession() {
@@ -245,8 +268,8 @@ class ScanRenderer(
             synchronized(sessionLock) {
                 discardSessionLocked()
             }
-            postErrorOnce(errorCode(e))
             scheduleRetry()
+            postErrorOnce(failureCode(e, "update"))
             return
         }
 
