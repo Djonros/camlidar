@@ -52,8 +52,10 @@ class L10nTest {
         val ru = L10n.strings(L10n.Lang.RU)
         assertTrue(en.scanTitle.isNotBlank())
         assertTrue(ru.scanTitle.isNotBlank())
-        assertTrue(en.scanStatsLine.contains("%s") && en.scanStatsLine.countOf("%s") == 3)
-        assertTrue(ru.scanStatsLine.contains("%s") && ru.scanStatsLine.countOf("%s") == 3)
+        assertTrue(en.scanStatsLine.isNotBlank())
+        assertTrue(ru.scanStatsLine.isNotBlank())
+        assertEquals(3, en.scanStatsLine.split("%s").size - 1)
+        assertEquals(3, ru.scanStatsLine.split("%s").size - 1)
         assertTrue(en.scanExportNeedsLicense.contains("license"))
         assertTrue(ru.scanExportNeedsLicense.contains("лиценз"))
         assertEquals(
