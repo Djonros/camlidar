@@ -51,12 +51,6 @@ class ScanRenderer(
     @Volatile private var retryAttempts: Int = 0
     private val retryRunnable = Runnable { startSession() }
 
-    // Status budget: after this many fresh-session attempts the error stays
-    // on screen (with "stopped") and retries stop until a lifecycle change.
-    companion object {
-        const val MAX_RETRY_ATTEMPTS = 6
-    }
-
     // Dedupe error posts: the GL thread would otherwise re-post the same
     // code every frame until the retry lands.
     @Volatile private var lastPostedError: String? = null
@@ -547,6 +541,11 @@ class ScanRenderer(
     companion object {
         // Portrait-locked activity; camera-to-display rotation is fixed.
         private const val rotation0 = 0
+
+        // Status budget: after this many fresh-session attempts the error
+        // stays on screen (with "stopped") and retries stop until a
+        // lifecycle change.
+        const val MAX_RETRY_ATTEMPTS = 6
 
         // Cached viewport size: setDisplayGeometry + preview aspect.
         private var viewportW = 1
