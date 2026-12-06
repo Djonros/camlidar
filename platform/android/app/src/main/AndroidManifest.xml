@@ -4,6 +4,13 @@
     <!-- Camera capture arrives in the capture increment; declared now so the
          manifest is final-shaped. ARCore (depth-from-motion) requires it. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- In-app update check + APK download from GitHub Releases
+         (docs/release-android.md). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Handing the downloaded APK to the system installer (user confirms
+         the actual install; also needs "install unknown apps" grant on
+         first update - Android asks on its own). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <!-- Depth-from-motion via ARCore Depth API; not a hardware requirement. -->
@@ -33,6 +40,17 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <!-- Shares the downloaded update APK with the system installer. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- ARCore availability check lands with the ARCore Depth integration. -->
         <meta-data android:name="com.google.ar.core" android:value="optional" />

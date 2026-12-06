@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider paths: the downloaded update APK lives in cacheDir
+     (Updater.installPrompt hands it to the system installer). -->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

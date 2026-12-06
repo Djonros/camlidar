@@ -58,3 +58,19 @@ APK arm64-v8a, Android 10+. Скачать из GitHub Release → разреш�
 установку из этого источника → запустить. На экране появится device-код
 для письма владельцу (выдача лицензии — docs/monetization.md); без
 лицензии экспорт заблокирован (`CoreError::LicenseRequired`).
+
+## Обновления из приложения
+
+Кнопка «Check for updates» в приложении: запрос
+`api.github.com/repos/Djonros/camlidar/releases/latest` → сравнение тега
+с текущей версией → скачивание `camlidar-<тег>-arm64.apk` в
+`cacheDir/updates/` → системный установщик через FileProvider
+(`ACTION_VIEW`, `application/vnd.android.package-archive`). Требуются
+`INTERNET` + `REQUEST_INSTALL_PACKAGES` (манифест) и разовый грант
+«install unknown apps» для Camlidar — Android сам показывает запрос при
+первом обновлении. Обновление с той же подписью ставится поверх без
+удаления (данные и лицензия сохраняются). Ошибки сети молча показывают
+«update check failed» — проверка не мешает работе приложения.
+
+iOS обновляется стандартно через TestFlight/App Store; in-app update
+check не нужен (docs/architecture.md).

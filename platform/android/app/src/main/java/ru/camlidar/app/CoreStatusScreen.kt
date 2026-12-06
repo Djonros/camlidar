@@ -16,11 +16,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +31,9 @@ import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Skeleton status screen plus the license section (docs/monetization.md):
@@ -54,6 +59,10 @@ fun CoreStatusScreen(
     // "Open with", so the status line re-reads the core state.
     var status by remember(licenseVersion) { mutableStateOf(licenseStatusText()) }
     var message by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    var updateState by remember {
+        mutableStateOf<String?>(null)
+    }
 
     // Launches "Open with"-style picking; any mime type is accepted because
     // mail clients often store .license as application/octet-stream.
@@ -149,11 +158,42 @@ fun CoreStatusScreen(
         }) {
             Text(text = "Import license file…")
         }
+        OutlinedButton(onClick = {
+            updateState = "checking for updates…"
+            scope.launch {
+                updateState = checkAndOfferUpdate(context, coreVersion)
+            }
+        }) {
+            Text(text = "Check for updates")
+        }
+        updateState?.let {
+            Text(text = it, style = MaterialTheme.typography.bodySmall)
+        }
         message?.let {
             Text(text = it, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
+
+/**
+ * One update cycle: query GitHub for the latest release, download the arm64
+ * APK when it differs from this build, hand it to the system installer.
+ * Returns the user-facing outcome text.
+ */
+private suspend fun checkAndOfferUpdate(context: Context, currentVersion: String): String =
+    withContext(Dispatchers.IO) {
+        val update = Updater.latestRelease()
+            ?: return@withContext "update check failed (no network?)"
+        if (update.latestTag.removePrefix("v") == currentVersion) {
+            return@withContext "you are on the latest version ($currentVersion)"
+        }
+        val apk = File(File(context.cacheDir, "updates"), update.assetName)
+        if (!Updater.download(update, apk)) {
+            return@withContext "download failed - try again or get the APK from GitHub"
+        }
+        Updater.installPrompt(context, apk)
+        "installing ${update.latestTag} - confirm in the installer"
+    }
 
 @Composable
 private fun SelectionContainerBlock(code: String) {
