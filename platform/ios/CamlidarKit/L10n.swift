@@ -56,6 +56,7 @@ public enum L10n {
         public let licenseInstalled: String
         public let notLicenseFile: String
         public let licenseRejected: String
+        public let cannotReadFile: String
         public let licenseRequestSubject: String
         public let licenseRequestBody: (String, String) -> String
     }
@@ -88,6 +89,7 @@ public enum L10n {
                 licenseInstalled: "лицензия установлена, экспорт разблокирован",
                 notLicenseFile: "это не файл лицензии Camlidar",
                 licenseRejected: "лицензия отклонена (другое устройство, истёк срок или недействительна)",
+                cannotReadFile: "не удалось прочитать файл",
                 licenseRequestSubject: "Запрос лицензии Camlidar",
                 licenseRequestBody: { code, dev in
                     "Здравствуйте!\n\n" +
@@ -124,6 +126,7 @@ public enum L10n {
                 licenseInstalled: "license installed, export unlocked",
                 notLicenseFile: "not a Camlidar license file",
                 licenseRejected: "license rejected (wrong device, expired, or invalid)",
+                cannotReadFile: "cannot read file",
                 licenseRequestSubject: "Camlidar license request",
                 licenseRequestBody: { code, dev in
                     "Hello,\n\n" +
