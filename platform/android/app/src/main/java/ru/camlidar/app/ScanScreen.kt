@@ -122,17 +122,26 @@ fun ScanScreen(
                     if (cameraGranted) renderer.resumeSession()
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    if (cameraGranted) renderer.pauseSession()
+                    // GL first: the render thread must be idle (no update()
+                    // in flight) before session.pause() runs on the main
+                    // thread; ARCore forbids concurrent calls.
                     activity?.let { glView.onPause() }
+                    if (cameraGranted) renderer.pauseSession()
                 }
                 else -> Unit
             }
         }
         activity?.lifecycle?.addObserver(observer)
+        // Entering mid-resume (permission granted, recomposition): the
+        // lifecycle already emitted ON_RESUME, so drive the start here.
+        if (activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true) {
+            glView.onResume()
+            if (cameraGranted) renderer.resumeSession()
+        }
         onDispose {
             activity?.lifecycle?.removeObserver(observer)
-            renderer.pauseSession()
             glView.onPause()
+            renderer.pauseSession()
         }
     }
 

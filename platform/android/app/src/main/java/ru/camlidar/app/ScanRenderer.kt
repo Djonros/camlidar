@@ -4,6 +4,8 @@ import android.content.Context
 import android.media.Image
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.os.Handler
+import android.os.Looper
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
 import com.google.ar.core.Session
@@ -35,8 +37,17 @@ class ScanRenderer(
     private val onError: (message: String) -> Unit,
 ) : GLSurfaceView.Renderer {
 
+    // ARCore Session is not thread-safe: lifecycle callbacks run on the
+    // main thread while onDrawFrame/onSurfaceChanged run on the GL thread.
+    // Every session access below takes this lock (canonical ARCore sample
+    // pattern); resume() racing update() crashes natively otherwise.
+    private val sessionLock = Any()
     private var session: Session? = null
     private var sessionFailed: Boolean = false
+
+    // Compose state must only be written on the main thread; the GL thread
+    // posts through this handler.
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Capture-side reusable buffers (GL thread only).
     private var depthMeters: FloatArray = FloatArray(0)
@@ -58,42 +69,50 @@ class ScanRenderer(
 
     /** Creates/resumes the ARCore session and the fusion session. */
     fun resumeSession() {
+        // Called from the main thread; nothing touches the session here, so
+        // no lock is held while exceptions are marshalled to onError().
         if (sessionFailed) {
             return
         }
-        if (session == null) {
-            try {
-                val s = Session(context)
-                if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                    val config = s.config
-                    config.depthMode = Config.DepthMode.AUTOMATIC
-                    s.configure(config)
-                } else {
-                    onError("depth_mode_unsupported")
-                    sessionFailed = true
-                    return
+        try {
+            synchronized(sessionLock) {
+                if (session == null) {
+                    val s = Session(context)
+                    if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                        val config = s.config
+                        config.depthMode = Config.DepthMode.AUTOMATIC
+                        s.configure(config)
+                    } else {
+                        sessionFailed = true
+                        postError("depth_mode_unsupported")
+                        return
+                    }
+                    session = s
                 }
-                session = s
-            } catch (e: Exception) {
-                sessionFailed = true
-                onError(
-                    when (e) {
-                        is UnavailableArcoreNotInstalledException -> "arcore_not_installed"
-                        is UnavailableApkTooOldException -> "arcore_apk_too_old"
-                        is UnavailableSdkTooOldException -> "arcore_sdk_too_old"
-                        is UnavailableDeviceNotCompatibleException -> "device_not_compatible"
-                        else -> "arcore_session_failed"
-                    },
-                )
-                return
+                session?.resume()
             }
+        } catch (e: Exception) {
+            sessionFailed = true
+            postError(
+                when (e) {
+                    is UnavailableArcoreNotInstalledException -> "arcore_not_installed"
+                    is UnavailableApkTooOldException -> "arcore_apk_too_old"
+                    is UnavailableSdkTooOldException -> "arcore_sdk_too_old"
+                    is UnavailableDeviceNotCompatibleException -> "device_not_compatible"
+                    is CameraNotAvailableException -> "camera_unavailable"
+                    is SecurityException -> "camera_permission_rejected"
+                    else -> "arcore_session_failed"
+                },
+            )
+            return
         }
-        session?.resume()
         CamlidarCapture.scanStart(RamInfo.totalBytes(context))
     }
 
     fun pauseSession() {
-        session?.pause()
+        synchronized(sessionLock) {
+            session?.pause()
+        }
         CamlidarCapture.scanStop()
     }
 
@@ -114,20 +133,25 @@ class ScanRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES20.glViewport(0, 0, width, height)
         Companion.storeViewport(width, height)
-        session?.setDisplayGeometry(rotation0, width, height)
+        synchronized(sessionLock) {
+            session?.setDisplayGeometry(rotation0, width, height)
+        }
     }
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-        val s = session ?: run {
-            publishStats(tracking = false)
-            return
-        }
-
         val frame: Frame = try {
-            s.update()
-        } catch (e: CameraNotAvailableException) {
-            onError("camera_unavailable")
+            synchronized(sessionLock) {
+                val s = session ?: run {
+                    publishStats(tracking = false)
+                    return
+                }
+                s.update()
+            }
+        } catch (e: Exception) {
+            // Any ARCore failure becomes a status line, never a crash:
+            // CameraNotAvailable, SecurityException, dead object etc.
+            postError("camera_unavailable")
             publishStats(tracking = false)
             return
         }
@@ -137,7 +161,7 @@ class ScanRenderer(
 
         if (tracking) {
             try {
-                captureFrame(s, frame)
+                captureFrame(frame)
             } catch (e: NotTrackingException) {
                 // Tracking dropped mid-frame: skip this frame.
             }
@@ -149,7 +173,7 @@ class ScanRenderer(
 
     // ---- capture ----
 
-    private fun captureFrame(session: Session, frame: Frame) {
+    private fun captureFrame(frame: Frame) {
         val depth: Image = frame.acquireDepthImage16Bits()
         depth.use { image ->
             val width = image.width
@@ -250,7 +274,11 @@ class ScanRenderer(
 
         val indices = CamlidarCapture.scanMeshIndices()
         val n = indices?.size ?: 0
-        if (n > 0 && indices != null) {
+        // GLES20 glDrawElements uses GL_UNSIGNED_SHORT: vertex indices must
+        // fit in u16, otherwise the draw corrupts memory on some drivers.
+        // Cap the drawn mesh; the exported mesh keeps everything.
+        val maxIndices = if (verts.size / 6 <= 65535) n else 0
+        if (maxIndices > 0 && indices != null) {
             val ib = indexBuffer
             if (ib == null || ib.capacity() < n * 2) {
                 indexBuffer =
@@ -264,14 +292,23 @@ class ScanRenderer(
         } else {
             indexBuffer = null
         }
-        indexCount = n
+        indexCount = maxIndices
     }
 
     private fun publishStats(tracking: Boolean) {
         val stats = CamlidarCapture.scanStats()
         if (stats != null) {
-            onStats(stats[0], stats[1], stats[2], tracking)
+            postStats(stats[0], stats[1], stats[2], tracking)
         }
+    }
+
+    /** GL-thread -> main-thread marshalling for Compose state writes. */
+    private fun postStats(frames: Long, points: Long, triangles: Long, tracking: Boolean) {
+        mainHandler.post { onStats(frames, points, triangles, tracking) }
+    }
+
+    private fun postError(message: String) {
+        mainHandler.post { onError(message) }
     }
 
     private fun drawCloud() {

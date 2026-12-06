@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -16,10 +17,12 @@
 namespace {
 
 // One fusion session per app process: created by scanStart, fed by
-// scanAddFrame, drained by the preview/mesh/export calls. All scan JNI
-// calls come from the GL render thread (ScanRenderer), so a plain member
-// pointer is sufficient synchronization.
+// scanAddFrame, drained by the preview/mesh/export calls. Scan calls come
+// from two threads (ScanRenderer: GL render thread; ScanScreen export/reset
+// buttons: main thread), so every access takes g_fusion_mutex; a plain
+// pointer race would be a use-after-free on reset/export.
 camlidar::capture::FusionStage* g_fusion = nullptr;
+std::mutex g_fusion_mutex;
 
 // Last error code from the most recent scan JNI call (CoreError values).
 jint g_last_error = 0;
@@ -41,6 +44,7 @@ extern "C" {
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/,
                                                jlong total_ram_bytes) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion != nullptr) {
         delete g_fusion;
         g_fusion = nullptr;
@@ -66,15 +70,15 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
 
 JNIEXPORT void JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     delete g_fusion;
     g_fusion = nullptr;
 }
 
 JNIEXPORT void JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/) {
-    if (g_fusion != nullptr) {
-        delete g_fusion;
-    }
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    delete g_fusion;
     g_fusion = nullptr;
     g_last_error = 0;
 }
@@ -94,6 +98,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     const jint n = length <= available ? length : available;
     std::vector<jbyte> bytes(static_cast<std::size_t>(n));
     env->GetByteArrayRegion(frame_bytes, 0, n, bytes.data());
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
+    }
     auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.data()),
         static_cast<std::size_t>(n),
@@ -109,6 +117,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
 // [frames_fused, point_count, triangle_count] or null before scanStart.
 JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return nullptr;
     }
@@ -132,6 +141,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanGetLastError(JNIEnv* /*env*/, jobject /
 // scanStart; empty array while the cloud is still empty.
 JNIEXPORT jfloatArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanMeshVertices(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return nullptr;
     }
@@ -155,6 +165,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanMeshVertices(JNIEnv* env, jobject /*thi
 // Triangle index stream (flat, 3 per face) for the GL preview.
 JNIEXPORT jintArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanMeshIndices(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return nullptr;
     }
@@ -175,6 +186,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanMeshIndices(JNIEnv* env, jobject /*thiz
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
                                                 jbyteArray path_bytes, jint format) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 2});
     }
