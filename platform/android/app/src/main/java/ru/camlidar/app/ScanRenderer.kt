@@ -43,7 +43,17 @@ class ScanRenderer(
     // pattern); resume() racing update() crashes natively otherwise.
     private val sessionLock = Any()
     private var session: Session? = null
-    private var sessionFailed: Boolean = false
+
+    // CameraNotAvailable from resume() is documented as "camera isn't
+    // available yet" - transient. A half-built session that failed resume()
+    // never recovers by calling resume() again: discard the whole native
+    // session and build a fresh one after a short backoff.
+    @Volatile private var retryAttempts: Int = 0
+    private val retryRunnable = Runnable { startSession() }
+
+    // Dedupe error posts: the GL thread would otherwise re-post the same
+    // code every frame until the retry lands.
+    @Volatile private var lastPostedError: String? = null
 
     // Compose state must only be written on the main thread; the GL thread
     // posts through this handler.
@@ -67,51 +77,131 @@ class ScanRenderer(
 
     private val mvpMatrix = FloatArray(16)
 
-    /** Creates/resumes the ARCore session and the fusion session. */
+    /** Creates/resumes the ARCore session and starts the fusion session. */
     fun resumeSession() {
-        // Called from the main thread; nothing touches the session here, so
-        // no lock is held while exceptions are marshalled to onError().
-        if (sessionFailed) {
+        // Main thread. An existing paused session just resumes; a session
+        // whose resume fails is discarded and rebuilt by the retry path.
+        synchronized(sessionLock) {
+            if (session == null) {
+                retryAttempts = 0
+                lastPostedError = null
+                startSession()
+                return
+            }
+            try {
+                session?.resume()
+            } catch (e: Exception) {
+                discardSessionLocked()
+                postErrorOnce(errorCode(e))
+                scheduleRetry()
+            }
+        }
+    }
+
+    // Builds a fresh ARCore session; on failure tears the broken native
+    // session down and retries with backoff instead of sticking forever.
+    private fun startSession() {
+        // A retry may fire after resumeSession already succeeded: never
+        // create a second native session on top of a live one.
+        synchronized(sessionLock) {
+            if (session != null) {
+                return
+            }
+        }
+        val s: Session = try {
+            val fresh = Session(context)
+            if (fresh.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                val config = fresh.config
+                config.depthMode = Config.DepthMode.AUTOMATIC
+                fresh.configure(config)
+            } else {
+                postErrorOnce("depth_mode_unsupported")
+                return
+            }
+            fresh
+        } catch (e: Exception) {
+            postErrorOnce(errorCode(e))
+            scheduleRetry()
             return
+        }
+        synchronized(sessionLock) {
+            session = s
         }
         try {
             synchronized(sessionLock) {
-                if (session == null) {
-                    val s = Session(context)
-                    if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                        val config = s.config
-                        config.depthMode = Config.DepthMode.AUTOMATIC
-                        s.configure(config)
-                    } else {
-                        sessionFailed = true
-                        postError("depth_mode_unsupported")
-                        return
-                    }
-                    session = s
-                }
-                session?.resume()
+                s.resume()
             }
         } catch (e: Exception) {
-            sessionFailed = true
-            postError(
-                when (e) {
-                    is UnavailableArcoreNotInstalledException -> "arcore_not_installed"
-                    is UnavailableApkTooOldException -> "arcore_apk_too_old"
-                    is UnavailableSdkTooOldException -> "arcore_sdk_too_old"
-                    is UnavailableDeviceNotCompatibleException -> "device_not_compatible"
-                    is CameraNotAvailableException -> "camera_unavailable"
-                    is SecurityException -> "camera_permission_rejected"
-                    else -> "arcore_session_failed"
-                },
-            )
+            synchronized(sessionLock) {
+                discardSessionLocked()
+            }
+            postErrorOnce(errorCode(e))
+            scheduleRetry()
             return
         }
+        retryAttempts = 0
+        lastPostedError = null
         CamlidarCapture.scanStart(RamInfo.totalBytes(context))
     }
 
+    // Discards a broken session: null it under the lock so the GL thread
+    // stops touching it immediately, then pause+close the native object on
+    // a background thread (close() takes seconds; docs forbid blocking the
+    // main thread with it).
+    private fun discardSessionLocked() {
+        val old = session
+        session = null
+        if (old != null) {
+            Thread {
+                try {
+                    old.pause()
+                } catch (_: Exception) {
+                }
+                try {
+                    old.close()
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
+        CamlidarCapture.scanStop()
+        vertexBuffer = null
+        indexBuffer = null
+        indexCount = 0
+        lastFrames = -1
+    }
+
+    // Fresh-session retry with backoff: CameraNotAvailable usually means
+    // the previous camera owner hasn't fully released it yet; retrying
+    // with a brand-new session recovers without user action.
+    private fun scheduleRetry() {
+        retryAttempts++
+        if (retryAttempts > 6) {
+            return
+        }
+        val delayMs = 500L * (1L shl (retryAttempts - 1))
+        mainHandler.postDelayed(retryRunnable, delayMs)
+    }
+
+    // Maps ARCore failures to the status-line codes; unknown exceptions
+    // append the class name so a device-specific failure is identifiable
+    // from the on-screen status alone.
+    private fun errorCode(e: Exception): String = when (e) {
+        is UnavailableArcoreNotInstalledException -> "arcore_not_installed"
+        is UnavailableApkTooOldException -> "arcore_apk_too_old"
+        is UnavailableSdkTooOldException -> "arcore_sdk_too_old"
+        is UnavailableDeviceNotCompatibleException -> "device_not_compatible"
+        is CameraNotAvailableException -> "camera_unavailable"
+        is SecurityException -> "camera_permission_rejected"
+        else -> "arcore_session_failed:" + e.javaClass.simpleName
+    }
+
     fun pauseSession() {
+        mainHandler.removeCallbacks(retryRunnable)
         synchronized(sessionLock) {
-            session?.pause()
+            try {
+                session?.pause()
+            } catch (_: Exception) {
+            }
         }
         CamlidarCapture.scanStop()
     }
@@ -149,10 +239,14 @@ class ScanRenderer(
                 s.update()
             }
         } catch (e: Exception) {
-            // Any ARCore failure becomes a status line, never a crash:
-            // CameraNotAvailable, SecurityException, dead object etc.
-            postError("camera_unavailable")
-            publishStats(tracking = false)
+            // Any ARCore failure becomes a status line, never a crash. The
+            // broken session is discarded and rebuilt with backoff; until
+            // then keep drawing the preview state without it.
+            synchronized(sessionLock) {
+                discardSessionLocked()
+            }
+            postErrorOnce(errorCode(e))
+            scheduleRetry()
             return
         }
 
@@ -307,7 +401,13 @@ class ScanRenderer(
         mainHandler.post { onStats(frames, points, triangles, tracking) }
     }
 
-    private fun postError(message: String) {
+    // GL-thread -> main-thread, deduped: the render loop would otherwise
+    // re-post the same code every frame until a retry succeeds.
+    private fun postErrorOnce(message: String) {
+        if (lastPostedError == message) {
+            return
+        }
+        lastPostedError = message
         mainHandler.post { onError(message) }
     }
 
