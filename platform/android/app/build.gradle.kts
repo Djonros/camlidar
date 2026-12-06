@@ -128,5 +128,8 @@ dependencies {
     // JUnit only: native core tests live in ctest; Android unit tests cover
     // JNI bridging logic that is testable on the JVM.
     testImplementation("junit:junit:4.13.2")
+    // android.jar ships org.json stubs that throw on the JVM; this real
+    // implementation keeps UpdaterTest on the plain-JVM unit test path.
+    testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
