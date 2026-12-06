@@ -3,7 +3,6 @@ package ru.camlidar.app
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.math.abs
 
 /**
  * Pins the ARCore -> core conversion math (ArCoreMath): unit scale,
@@ -110,7 +109,9 @@ class ArCoreMathTest {
     @Test
     fun constantsPinTheHalfTurnAboutX() {
         assertEquals(Math.PI, ArCoreMath.FLIP_ANGLE_RAD, 1e-12)
-        assertEquals(abs(ArCoreMath.FLIP_QX), ArCoreMath.FLIP_QW, 1e-12)
+        // 180-deg quaternion: (sin(90 deg), 0, 0, cos(90 deg)) = (1, 0, 0, 0).
+        assertEquals(1.0, ArCoreMath.FLIP_QX, 0.0)
+        assertEquals(0.0, ArCoreMath.FLIP_QW, 0.0)
         assertEquals(1.0, ArCoreMath.FLIP_QX * ArCoreMath.FLIP_QX + ArCoreMath.FLIP_QW * ArCoreMath.FLIP_QW, 1e-12)
     }
 

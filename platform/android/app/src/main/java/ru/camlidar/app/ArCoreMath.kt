@@ -19,13 +19,13 @@ object ArCoreMath {
     const val MM_PER_METER = 1000.0
 
     /**
-     * Flip quaternion (x, y, z, w): 180 deg about X = (sin45, 0, 0, cos45),
-     * s = 1/sqrt(2) spelled as literals (const val needs a constant).
+     * Flip quaternion (x, y, z, w): diag(1, -1, -1) is a 180-degree turn
+     * about X, i.e. (sin(90 deg), 0, 0, cos(90 deg)) = (1, 0, 0, 0).
      */
-    const val FLIP_QX: Double = 0.7071067811865476
+    const val FLIP_QX: Double = 1.0
     const val FLIP_QY = 0.0
     const val FLIP_QZ = 0.0
-    const val FLIP_QW: Double = 0.7071067811865476
+    const val FLIP_QW: Double = 0.0
 
     /** Half turn about X in radians (documented for the flip derivation). */
     const val FLIP_ANGLE_RAD: Double = Math.PI
