@@ -206,10 +206,10 @@ class ScanRenderer(
             // Google raw-depth recipe (3D reconstruction): raw depth carries
             // higher per-pixel accuracy plus a confidence map; AUTOMATIC
             // smooths and interpolates, which mushed the laptop scan.
-            rawDepthMode = fresh.isDepthModeSupported(Config.DepthMode.RAW_DEPTH)
+            rawDepthMode = fresh.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)
             val config = fresh.config
             config.depthMode =
-                if (rawDepthMode) Config.DepthMode.RAW_DEPTH else Config.DepthMode.AUTOMATIC
+                if (rawDepthMode) Config.DepthMode.RAW_DEPTH_ONLY else Config.DepthMode.AUTOMATIC
             fresh.configure(config)
             fresh
         } catch (e: Exception) {
