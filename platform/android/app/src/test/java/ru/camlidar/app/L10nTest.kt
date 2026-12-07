@@ -95,4 +95,22 @@ class L10nTest {
         assertTrue(en.scanHintPaused.contains("paused"))
         assertTrue(ru.scanHintPaused.contains("пауза"))
     }
+
+    @Test
+    fun volumeAndReprocessStringsMirrorInBothLanguages() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        assertEquals("Recenter", en.scanVolumeRecenter)
+        assertEquals("Перецентровать", ru.scanVolumeRecenter)
+        assertEquals("Reprocess", en.scanReprocess)
+        assertEquals("Пересчитать", ru.scanReprocess)
+        assertEquals(2, en.scanVolumeInfo.split("%s").size - 1)
+        assertEquals(2, ru.scanVolumeInfo.split("%s").size - 1)
+        assertEquals("r = 0.50 m · 0.70 m", L10n.sub2(en.scanVolumeInfo, "0.50", "0.70"))
+        assertEquals("r = 0.50 м · 0.70 м", L10n.sub2(ru.scanVolumeInfo, "0.50", "0.70"))
+        assertTrue(en.scanReprocessRunning.contains("reprocess"))
+        assertTrue(ru.scanReprocessRunning.contains("пересчит"))
+        assertTrue(en.scanReprocessPartial.contains("unavailable"))
+        assertTrue(ru.scanReprocessPartial.contains("недоступен"))
+    }
 }

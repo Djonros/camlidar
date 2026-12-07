@@ -147,8 +147,18 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   (OpenGL-конвенция −Z вперёд) конвертируется композицией с флипом
   diag(1,−1,−1) — кватернион `q ⊗ (s,0,0,s)`, s=√½ — в конвенцию ядра +Z
   вперёд, Y вниз). JNI-сессия фьюжна (CamlidarCapture.cpp → FusionStage):
-  start/addFrame/stats/vertices/indices/export; превью — GL_POINTS/треуголь-
-  ники в GLSurfaceView (бесплатно), экспорт PLY/OBJ через SAF-CreateDocument
-  с лицензионным гейтом Entitlement (ERR_LICENSE_REQUIRED). Чистая конверсия
-  — ArCoreMath (JVM-тесты ArCoreMathTest); строки — L10n (scan*). Живой прогон
-  на устройстве — вручную (CI собирает, но не сканирует).
+  start/addFrame/stats/vertices/indices/export/setVolume/framesStored/reprocess;
+  превью — GL_POINTS/треугольники в GLSurfaceView (бесплатно), экспорт PLY/OBJ
+  через SAF-CreateDocument с лицензионным гейтом Entitlement
+  (ERR_LICENSE_REQUIRED). Чистая конверсия — ArCoreMath (JVM-тесты
+  ArCoreMathTest); строки — L10n (scan*). Живой прогон на устройстве —
+  вручную (CI собирает, но не сканирует).
+- Объём сканирования (фронт-гейт в FusionStage): сфера в мировых координатах
+  (`VolumeClip`, дефолт выключен, r=0.5 м). Точки вне сферы не фьюзятся;
+  конфиг не сериализуется в FST2 (чекпоинт bit-exact при disabled). Auto-center
+  на первом кадре с трекингом: медиана валидной глубины в центральной трети
+  (fallback 0.5 м). Смена центра/радиуса — со следующего кадра. In-memory
+  reprocess: JNI хранит сырые CDF2-кадры (кап 200 МиБ; при переполнении
+  `scanFramesStored < frames_fused`, кнопка «Пересчитать» недоступна),
+  `scanReprocess` создаёт свежий FusionStage и реплеит префикс с текущим
+  объёмом. TSDF-ограничение и бокс — будущие вехи; `.cmlscan` — тоже.

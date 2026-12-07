@@ -1,6 +1,8 @@
 #include "camlidar/capture/FusionStage.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 
 #include "camlidar/capture/FrameCodec.h"
@@ -27,9 +29,60 @@ constexpr std::uint32_t kStateVersion = 2;
 constexpr std::size_t kMaxPendingBytes = 64u * 1024u * 1024u;    // sanity bound
 constexpr std::size_t kMaxCloudPoints = 64u * 1024u * 1024u;     // sanity bound
 constexpr std::size_t kMaxTriangleIndices = 192u * 1024u * 1024u;
+
+bool volume_clip_valid(const VolumeClip& clip) noexcept {
+    if (!clip.enabled) {
+        return true;
+    }
+    return clip.radius > 0.0 && std::isfinite(clip.radius) &&
+           std::isfinite(clip.center[0]) && std::isfinite(clip.center[1]) &&
+           std::isfinite(clip.center[2]);
+}
+
+// Drops world points outside the sphere. Screen-space meshing then skips
+// incomplete quads, so connectivity stays correct without remapping.
+void apply_volume_clip(UnprojectedFrame& cloud, const VolumeClip& clip) {
+    if (!clip.enabled) {
+        return;
+    }
+    const double r2 = clip.radius * clip.radius;
+    const std::size_t n = cloud.point_count();
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double dx = cloud.points[i * 3 + 0] - clip.center[0];
+        const double dy = cloud.points[i * 3 + 1] - clip.center[1];
+        const double dz = cloud.points[i * 3 + 2] - clip.center[2];
+        if (dx * dx + dy * dy + dz * dz > r2) {
+            continue;
+        }
+        if (kept != i) {
+            cloud.points[kept * 3 + 0] = cloud.points[i * 3 + 0];
+            cloud.points[kept * 3 + 1] = cloud.points[i * 3 + 1];
+            cloud.points[kept * 3 + 2] = cloud.points[i * 3 + 2];
+            cloud.normals[kept * 3 + 0] = cloud.normals[i * 3 + 0];
+            cloud.normals[kept * 3 + 1] = cloud.normals[i * 3 + 1];
+            cloud.normals[kept * 3 + 2] = cloud.normals[i * 3 + 2];
+            cloud.pixel_indices[kept] = cloud.pixel_indices[i];
+            cloud.pixel_xy[kept] = cloud.pixel_xy[i];
+        }
+        ++kept;
+    }
+    cloud.points.resize(kept * 3);
+    cloud.normals.resize(kept * 3);
+    cloud.pixel_indices.resize(kept);
+    cloud.pixel_xy.resize(kept);
+}
 }  // namespace
 
 FusionStage::FusionStage(FusionOptions options) noexcept : options_(options) {}
+
+Result<void, Error> FusionStage::set_volume_clip(VolumeClip clip) noexcept {
+    if (!volume_clip_valid(clip)) {
+        return make_unexpected(Error{CoreError::InvalidArgument, 5});
+    }
+    options_.volume_clip = clip;
+    return {};
+}
 
 Result<pipeline::StageStatus, Error> FusionStage::process_chunk(pipeline::ChunkView chunk) {
     auto consumed = consume_bytes(chunk.data, chunk.size_bytes);
@@ -110,6 +163,9 @@ Result<void, Error> FusionStage::consume_bytes(const std::byte* data, std::size_
         if (!cloud) {
             return make_unexpected(cloud.error());
         }
+        // Per-frame read: a setter racing the next chunk is applied starting
+        // with this frame's already-decoded sibling only after this call.
+        apply_volume_clip(cloud.value(), options_.volume_clip);
 
         const std::uint32_t base = static_cast<std::uint32_t>(point_count());
         std::vector<std::uint32_t> frame_triangles;

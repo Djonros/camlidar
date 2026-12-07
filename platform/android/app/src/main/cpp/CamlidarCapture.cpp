@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -23,6 +24,7 @@ namespace {
 // pointer race would be a use-after-free on reset/export.
 camlidar::capture::FusionStage* g_fusion = nullptr;
 std::mutex g_fusion_mutex;
+camlidar::capture::FusionOptions g_options{};
 
 // Last error code from the most recent scan JNI call (CoreError values).
 jint g_last_error = 0;
@@ -33,6 +35,32 @@ jint g_last_error = 0;
 // point; triangles are bounded by points, so points dominate).
 constexpr std::size_t kBytesPerCloudPoint = 48;
 std::size_t g_max_cloud_points = 0;  // 0 = unlimited (budget unavailable)
+
+// In-memory CDF2/CDF3 replay buffer for scanReprocess. Cap is 200 MiB;
+// overflow drops further copies (g_frames_dropped) but still fuses.
+constexpr std::size_t kMaxStoredFrameBytes = 200u * 1024u * 1024u;
+std::vector<std::vector<std::uint8_t>> g_frames;
+std::size_t g_frames_bytes = 0;
+std::uint64_t g_frames_dropped = 0;
+camlidar::capture::VolumeClip g_volume{};
+
+void clear_stored_frames() {
+    g_frames.clear();
+    g_frames_bytes = 0;
+    g_frames_dropped = 0;
+}
+
+void maybe_store_frame(const std::uint8_t* data, std::size_t n) {
+    if (n == 0 || data == nullptr) {
+        return;
+    }
+    if (g_frames_bytes + n > kMaxStoredFrameBytes) {
+        ++g_frames_dropped;
+        return;
+    }
+    g_frames.emplace_back(data, data + n);
+    g_frames_bytes += n;
+}
 
 jint error_code(const camlidar::Error& error) {
     g_last_error = static_cast<jint>(error.code);
@@ -71,9 +99,17 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.min_depth = 0.3f;
     options.max_depth = 8.0f;
     options.max_depth_step = 0.35f;
+    g_options = options;
+    clear_stored_frames();
     g_fusion = new (std::nothrow) camlidar::capture::FusionStage(options);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 0});
+    }
+    auto clip = g_fusion->set_volume_clip(g_volume);
+    if (!clip) {
+        delete g_fusion;
+        g_fusion = nullptr;
+        return error_code(clip.error());
     }
     g_max_cloud_points = 0;
     const std::uint64_t budget =
@@ -99,6 +135,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     g_fusion = nullptr;
     g_max_cloud_points = 0;
     g_last_error = 0;
+    clear_stored_frames();
 }
 
 // Feeds one CDF2-encoded frame into the fusion stage. Returns a CoreError
@@ -125,6 +162,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
         g_fusion->point_count() >= g_max_cloud_points) {
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 2});
     }
+    maybe_store_frame(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                      static_cast<std::size_t>(n));
     auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.data()),
         static_cast<std::size_t>(n),
@@ -243,6 +282,69 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
     }
     if (error.code != camlidar::CoreError::None) {
         return error_code(error);
+    }
+    return ok();
+}
+
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetVolume(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                   jboolean enabled, jdouble cx, jdouble cy,
+                                                   jdouble cz, jdouble radius) {
+    if (enabled == JNI_TRUE) {
+        if (!(radius > 0.0) || !std::isfinite(radius) || !std::isfinite(cx) ||
+            !std::isfinite(cy) || !std::isfinite(cz)) {
+            return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 6});
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 3});
+    }
+    g_volume.enabled = enabled == JNI_TRUE;
+    g_volume.center[0] = cx;
+    g_volume.center[1] = cy;
+    g_volume.center[2] = cz;
+    g_volume.radius = radius;
+    auto set = g_fusion->set_volume_clip(g_volume);
+    if (!set) {
+        return error_code(set.error());
+    }
+    return ok();
+}
+
+JNIEXPORT jlong JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanFramesStored(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    return static_cast<jlong>(g_frames.size());
+}
+
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 4});
+    }
+    auto* neu = new (std::nothrow) camlidar::capture::FusionStage(g_options);
+    if (neu == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 3});
+    }
+    auto clip = neu->set_volume_clip(g_volume);
+    if (!clip) {
+        delete neu;
+        return error_code(clip.error());
+    }
+    delete g_fusion;
+    g_fusion = neu;
+    for (const auto& frame : g_frames) {
+        auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(frame.data()),
+            frame.size(),
+            0,
+            1,
+        });
+        if (!status) {
+            return error_code(status.error());
+        }
     }
     return ok();
 }

@@ -7,6 +7,9 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
 import com.google.ar.core.Session
@@ -31,6 +34,14 @@ import javax.microedition.khronos.opengles.GL10
  */
 enum class CaptureState { IDLE, ARMED, CAPTURING, PAUSED }
 
+data class VolumeState(
+    val enabled: Boolean = false,
+    val cx: Double = 0.0,
+    val cy: Double = 0.0,
+    val cz: Double = 0.0,
+    val radius: Double = ArCoreMath.VOLUME_DEFAULT_RADIUS,
+)
+
 /**
  * ARCore capture loop (docs/architecture.md, capture increment) plus the
  * free 3D point-cloud preview.
@@ -51,6 +62,7 @@ class ScanRenderer(
     ) -> Unit,
     private val onCaptureState: (state: CaptureState) -> Unit,
     private val onError: (message: String) -> Unit,
+    private val onVolumeInfo: (enabled: Boolean, radius: Double, distM: Double) -> Unit,
 ) : GLSurfaceView.Renderer {
 
     // ARCore Session is not thread-safe: lifecycle callbacks run on the
@@ -93,6 +105,29 @@ class ScanRenderer(
     // Capture-side reusable buffers (GL thread only).
     private var depthMeters: FloatArray = FloatArray(0)
     private var frameBytes: ByteArray = ByteArray(0)
+    private var lastDepthMm: IntArray = IntArray(0)
+    private var lastDepthW = 0
+    private var lastDepthH = 0
+    private var lastIntrinsics = DoubleArray(4)
+    private var lastCorePose = DoubleArray(0)
+    private var lastViewW = 1
+    private var lastViewH = 1
+
+    @Volatile private var volume = VolumeState()
+    @Volatile private var pendingAutoCenter = false
+    @Volatile private var pendingTap: Pair<Float, Float>? = null
+
+    private val viewMatrix = FloatArray(16)
+    private val projMatrix = FloatArray(16)
+    private var haveArMvp = false
+
+    private var gizmoProgram = 0
+    private var gizmoPosHandle = 0
+    private var gizmoMvpHandle = 0
+    private var gizmoColorHandle = 0
+    private var gizmoBuffer: FloatBuffer? = null
+    private var gizmoVertexCount = 0
+    private var lastGizmoKey = ""
 
     // Preview geometry, rebuilt after each fusion update (GL thread only);
     // lastFrames is also cleared from the main thread (resetScan), so it is
@@ -330,7 +365,49 @@ class ScanRenderer(
         // create it here so ARMED frames land somewhere. An existing
         // session is never replaced - Start continues the current cloud.
         ensureFusionSession()
+        pendingAutoCenter = true
         captureState = CaptureState.ARMED
+    }
+
+    fun requestAutoCenter() {
+        pendingAutoCenter = true
+    }
+
+    fun adjustRadius(factor: Double) {
+        val next = ArCoreMath.radiusStep(volume.radius, factor)
+        applyVolume(volume.copy(radius = next))
+    }
+
+    fun invalidatePreview() {
+        lastFrames = -1
+    }
+
+    fun attachGestures(view: GLSurfaceView) {
+        val scale = ScaleGestureDetector(
+            view.context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    adjustRadius(detector.scaleFactor.toDouble())
+                    return true
+                }
+            },
+        )
+        val taps = GestureDetector(
+            view.context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    pendingTap = Pair(e.x, e.y)
+                    lastViewW = view.width.coerceAtLeast(1)
+                    lastViewH = view.height.coerceAtLeast(1)
+                    return true
+                }
+            },
+        )
+        view.setOnTouchListener { _, event ->
+            scale.onTouchEvent(event)
+            taps.onTouchEvent(event)
+            true
+        }
     }
 
     /** Stops feeding frames; the accumulated cloud is kept for export. */
@@ -375,6 +452,10 @@ class ScanRenderer(
         positionHandle = GLES20.glGetAttribLocation(program, "a_position")
         normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
         mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
+        gizmoProgram = buildGizmoProgram()
+        gizmoPosHandle = GLES20.glGetAttribLocation(gizmoProgram, "a_position")
+        gizmoMvpHandle = GLES20.glGetUniformLocation(gizmoProgram, "u_mvp")
+        gizmoColorHandle = GLES20.glGetUniformLocation(gizmoProgram, "u_color")
         // A recreated GL context invalidates the old texture id: force the
         // next attachCameraTextureLocked() to regenerate and re-bind it.
         cameraTextureId = 0
@@ -424,6 +505,13 @@ class ScanRenderer(
 
         val camera = frame.camera
         val tracking = camera.trackingState == TrackingState.TRACKING
+        haveArMvp = false
+        if (tracking) {
+            camera.getViewMatrix(viewMatrix, 0)
+            camera.getProjectionMatrix(projMatrix, 0, 0.05f, 20.0f)
+            android.opengl.Matrix.multiplyMM(mvpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+            haveArMvp = true
+        }
 
         // Start-on-aim: ARMED flips to CAPTURING on the first tracked
         // frame; the flip is posted so the UI button row follows.
@@ -432,21 +520,26 @@ class ScanRenderer(
             postCaptureState()
         }
 
-        if (tracking && captureState == CaptureState.CAPTURING) {
+        if (tracking && captureState != CaptureState.IDLE) {
             try {
-                captureFrame(frame)
+                sampleAndMaybeFuse(frame)
             } catch (e: NotTrackingException) {
                 // Tracking dropped mid-frame: skip this frame.
             }
         }
+        handlePendingTap()
         updatePreview()
         publishStats(tracking = tracking, capturing = captureState == CaptureState.CAPTURING)
+        if (!haveArMvp) {
+            computeMvp()
+        }
         drawCloud()
+        drawVolumeGizmo()
     }
 
     // ---- capture ----
 
-    private fun captureFrame(frame: Frame) {
+    private fun sampleAndMaybeFuse(frame: Frame) {
         val depth: Image = frame.acquireDepthImage16Bits()
         depth.use { image ->
             val width = image.width
@@ -473,17 +566,38 @@ class ScanRenderer(
             if (depthMeters.size < pixels) {
                 depthMeters = FloatArray(pixels)
             }
+            if (lastDepthMm.size < pixels) {
+                lastDepthMm = IntArray(pixels)
+            }
             var o = 0
+            var valid = 0
             for (y in 0 until height) {
                 shortBuffer.position(y * rowStridePixels)
                 for (x in 0 until width) {
                     // u16 LE millimeters: Short sign-extends on toInt(), so
                     // mask to the unsigned 16-bit range; 0 stays 0 (missing).
                     val mm = shortBuffer.get().toInt() and 0xFFFF
-                    depthMeters[o++] = ArCoreMath.millimetersToMeters(mm).toFloat()
+                    lastDepthMm[o] = mm
+                    depthMeters[o] = ArCoreMath.millimetersToMeters(mm).toFloat()
+                    if (mm > 0) {
+                        valid++
+                    }
+                    o++
                 }
             }
             shortBuffer.position(0)
+            lastDepthW = width
+            lastDepthH = height
+            lastIntrinsics = k
+            lastCorePose = corePose.copyOf()
+
+            if (pendingAutoCenter) {
+                applyAutoCenter(valid)
+            }
+
+            if (captureState != CaptureState.CAPTURING) {
+                return@use
+            }
 
             // Keyframe gate (unbounded-growth mitigation): fuse only when
             // the camera moved far enough since the last fused frame, or
@@ -512,6 +626,107 @@ class ScanRenderer(
                 postCaptureState()
             }
         }
+    }
+
+    private fun applyAutoCenter(validPixels: Int) {
+        pendingAutoCenter = false
+        if (lastCorePose.size != 7) {
+            applyVolume(volume.copy(enabled = false))
+            postErrorOnce("volume_disabled_no_pose")
+            return
+        }
+        val medianMm = if (validPixels >= 1000) {
+            ArCoreMath.medianCentralThird(lastDepthMm, lastDepthW, lastDepthH)
+        } else {
+            0.0
+        }
+        val dist = if (medianMm > 0.0) medianMm / ArCoreMath.MM_PER_METER
+        else ArCoreMath.VOLUME_FALLBACK_DIST_M
+        val center = ArCoreMath.sphereCenterFromPose(lastCorePose, dist)
+        applyVolume(
+            VolumeState(
+                enabled = true,
+                cx = center[0],
+                cy = center[1],
+                cz = center[2],
+                radius = volume.radius,
+            ),
+        )
+    }
+
+    private fun handlePendingTap() {
+        val tap = pendingTap ?: return
+        pendingTap = null
+        if (lastDepthW <= 0 || lastDepthH <= 0 || lastCorePose.size != 7) {
+            return
+        }
+        val dx = (tap.first / lastViewW.toFloat() * lastDepthW).toInt()
+        val dy = (tap.second / lastViewH.toFloat() * lastDepthH).toInt()
+        var bestX = -1
+        var bestY = -1
+        var bestDist = Int.MAX_VALUE
+        for (oy in -3..3) {
+            for (ox in -3..3) {
+                val x = dx + ox
+                val y = dy + oy
+                if (x < 0 || y < 0 || x >= lastDepthW || y >= lastDepthH) {
+                    continue
+                }
+                val mm = lastDepthMm[y * lastDepthW + x]
+                if (mm <= 0) {
+                    continue
+                }
+                val d = ox * ox + oy * oy
+                if (d < bestDist) {
+                    bestDist = d
+                    bestX = x
+                    bestY = y
+                }
+            }
+        }
+        if (bestX < 0) {
+            return
+        }
+        val mm = lastDepthMm[bestY * lastDepthW + bestX]
+        val depthM = ArCoreMath.millimetersToMeters(mm)
+        val fx = lastIntrinsics[0]
+        val fy = lastIntrinsics[1]
+        val cx = lastIntrinsics[2]
+        val cy = lastIntrinsics[3]
+        if (fx == 0.0 || fy == 0.0) {
+            return
+        }
+        val camX = (bestX + 0.5 - cx) * depthM / fx
+        val camY = (bestY + 0.5 - cy) * depthM / fy
+        val hit = ArCoreMath.worldFromCameraPoint(lastCorePose, camX, camY, depthM)
+        applyVolume(
+            VolumeState(
+                enabled = true,
+                cx = hit[0],
+                cy = hit[1],
+                cz = hit[2],
+                radius = volume.radius,
+            ),
+        )
+    }
+
+    private fun applyVolume(next: VolumeState) {
+        volume = next
+        val rc = CamlidarCapture.scanSetVolume(next.enabled, next.cx, next.cy, next.cz, next.radius)
+        if (rc != CamlidarJni.ERR_OK && next.enabled) {
+            postErrorOnce("scan_set_volume_failed:$rc")
+        }
+        val dist = if (lastCorePose.size == 7) {
+            val dx = next.cx - lastCorePose[4]
+            val dy = next.cy - lastCorePose[5]
+            val dz = next.cz - lastCorePose[6]
+            kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+        } else {
+            0.0
+        }
+        val enabled = next.enabled
+        val radius = next.radius
+        mainHandler.post { onVolumeInfo(enabled, radius, dist) }
     }
 
     // True when the pose (quaternion xyzw + translation xyz) moved beyond
@@ -662,7 +877,6 @@ class ScanRenderer(
         GLES20.glEnableVertexAttribArray(normalHandle)
         vb.position(0)
 
-        computeMvp()
         GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
         val ib = indexBuffer
         if (ib != null && indexCount > 0) {
@@ -672,6 +886,87 @@ class ScanRenderer(
         }
         GLES20.glDisableVertexAttribArray(normalHandle)
         GLES20.glDisableVertexAttribArray(positionHandle)
+    }
+
+    private fun drawVolumeGizmo() {
+        val vol = volume
+        if (!vol.enabled || gizmoProgram == 0) {
+            return
+        }
+        ensureGizmoGeometry(vol)
+        val gb = gizmoBuffer ?: return
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glUseProgram(gizmoProgram)
+        GLES20.glVertexAttribPointer(gizmoPosHandle, 3, GLES20.GL_FLOAT, false, 12, gb)
+        GLES20.glEnableVertexAttribArray(gizmoPosHandle)
+        GLES20.glUniformMatrix4fv(gizmoMvpHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniform4f(gizmoColorHandle, 0.2f, 0.85f, 0.55f, 0.45f)
+        GLES20.glLineWidth(2f)
+        GLES20.glDrawArrays(GLES20.GL_LINES, 0, gizmoVertexCount)
+        GLES20.glDisableVertexAttribArray(gizmoPosHandle)
+        GLES20.glDisable(GLES20.GL_BLEND)
+    }
+
+    private fun ensureGizmoGeometry(vol: VolumeState) {
+        val key = "${vol.cx},${vol.cy},${vol.cz},${vol.radius}"
+        if (key == lastGizmoKey && gizmoBuffer != null) {
+            return
+        }
+        lastGizmoKey = key
+        val longs = 12
+        val lats = 8
+        val verts = ArrayList<Float>((longs * lats * 2 + longs * (lats - 1) * 2) * 3)
+        fun point(lat: Int, lon: Int): FloatArray {
+            val theta = Math.PI * lat / lats
+            val phi = 2.0 * Math.PI * lon / longs
+            val x = vol.cx + vol.radius * Math.sin(theta) * Math.cos(phi)
+            val y = vol.cy + vol.radius * Math.sin(theta) * Math.sin(phi)
+            val z = vol.cz + vol.radius * Math.cos(theta)
+            return floatArrayOf(x.toFloat(), y.toFloat(), z.toFloat())
+        }
+        fun add(a: FloatArray, b: FloatArray) {
+            verts.add(a[0]); verts.add(a[1]); verts.add(a[2])
+            verts.add(b[0]); verts.add(b[1]); verts.add(b[2])
+        }
+        for (lat in 0 until lats) {
+            for (lon in 0 until longs) {
+                add(point(lat, lon), point(lat, (lon + 1) % longs))
+                if (lat + 1 <= lats) {
+                    add(point(lat, lon), point(lat + 1, lon))
+                }
+            }
+        }
+        val arr = verts.toFloatArray()
+        gizmoVertexCount = arr.size / 3
+        val buf = ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        buf.put(arr)
+        buf.position(0)
+        gizmoBuffer = buf
+    }
+
+    private fun buildGizmoProgram(): Int {
+        val vertex = """
+            attribute vec3 a_position;
+            uniform mat4 u_mvp;
+            void main() {
+                gl_Position = u_mvp * vec4(a_position, 1.0);
+            }
+        """.trimIndent()
+        val fragment = """
+            precision mediump float;
+            uniform vec4 u_color;
+            void main() {
+                gl_FragColor = u_color;
+            }
+        """.trimIndent()
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragment)
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, vs)
+        GLES20.glAttachShader(p, fs)
+        GLES20.glLinkProgram(p)
+        return p
     }
 
     /**

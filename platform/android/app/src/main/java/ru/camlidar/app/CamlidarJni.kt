@@ -24,6 +24,8 @@ object CamlidarJni {
     /** CoreError values surfaced to Kotlin (Error.h must stay in sync). */
     const val ERR_OK = 0
     const val ERR_INVALID_ARGUMENT = 1
+    const val ERR_OUT_OF_MEMORY = 3
+    const val ERR_CANCELLED = 6
     const val ERR_LICENSE_REQUIRED = 7
 
     /**

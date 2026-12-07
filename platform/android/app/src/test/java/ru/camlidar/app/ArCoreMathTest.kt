@@ -107,6 +107,58 @@ class ArCoreMathTest {
     }
 
     @Test
+    fun medianCentralThirdUsesTheMiddleThirdAndIgnoresZeros() {
+        // 3x3: only the centre cell is in the central third (x,y in [1,2)).
+        val depth = intArrayOf(
+            100, 200, 300,
+            400, 1500, 600,
+            700, 800, 900,
+        )
+        assertEquals(1500.0, ArCoreMath.medianCentralThird(depth, 3, 3), 0.0)
+        val empty = IntArray(9)
+        assertEquals(0.0, ArCoreMath.medianCentralThird(empty, 3, 3), 0.0)
+    }
+
+    @Test
+    fun sphereCenterFromPoseWalksCoreForward() {
+        // Identity core pose after the X-flip: q=(1,0,0,0) maps +Z to +Z.
+        val pose = ArCoreMath.corePose(0f, 0f, 0f, 1f, 1f, 2f, 3f)
+        val c = ArCoreMath.sphereCenterFromPose(pose, 0.5)
+        assertEquals(1.0, c[0], 1e-12)
+        assertEquals(2.0, c[1], 1e-12)
+        assertEquals(3.5, c[2], 1e-12)
+    }
+
+    @Test
+    fun rayFromScreenAtPrincipalPointIsForward() {
+        val k = doubleArrayOf(100.0, 100.0, 50.0, 40.0)
+        val ray = ArCoreMath.rayFromScreen(50.0, 40.0, 100.0, 80.0, k)
+        assertEquals(0.0, ray[0], 1e-12)
+        assertEquals(0.0, ray[1], 1e-12)
+        assertEquals(1.0, ray[2], 1e-12)
+    }
+
+    @Test
+    fun worldRayFromCameraRayUsesPoseTranslationAndRotation() {
+        val pose = ArCoreMath.corePose(0f, 0f, 0f, 1f, 1f, 2f, 3f)
+        val world = ArCoreMath.worldRayFromCameraRay(pose, doubleArrayOf(0.0, 0.0, 1.0))
+        assertEquals(1.0, world[0], 1e-12)
+        assertEquals(2.0, world[1], 1e-12)
+        assertEquals(3.0, world[2], 1e-12)
+        assertEquals(0.0, world[3], 1e-12)
+        assertEquals(0.0, world[4], 1e-12)
+        assertEquals(1.0, world[5], 1e-12)
+    }
+
+    @Test
+    fun radiusStepMultipliesAndClamps() {
+        assertEquals(0.5, ArCoreMath.radiusStep(0.5, 1.0), 0.0)
+        assertEquals(0.15, ArCoreMath.radiusStep(0.15, 0.5), 0.0)
+        assertEquals(1.5, ArCoreMath.radiusStep(1.4, 2.0), 0.0)
+        assertEquals(0.15, ArCoreMath.radiusStep(Double.NaN, 1.1), 0.0)
+    }
+
+    @Test
     fun constantsPinTheHalfTurnAboutX() {
         assertEquals(Math.PI, ArCoreMath.FLIP_ANGLE_RAD, 1e-12)
         // 180-deg quaternion: (sin(90 deg), 0, 0, cos(90 deg)) = (1, 0, 0, 0).

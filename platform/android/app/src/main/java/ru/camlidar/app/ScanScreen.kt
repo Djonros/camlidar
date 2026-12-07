@@ -64,6 +64,11 @@ fun ScanScreen(
     var triangles by remember { mutableStateOf(0L) }
     var tracking by remember { mutableStateOf(false) }
     var captureState by remember { mutableStateOf(CaptureState.IDLE) }
+    var storedFrames by remember { mutableStateOf(0L) }
+    var volumeEnabled by remember { mutableStateOf(false) }
+    var volumeRadius by remember { mutableStateOf(ArCoreMath.VOLUME_DEFAULT_RADIUS) }
+    var volumeDist by remember { mutableStateOf(0.0) }
+    var reprocessing by remember { mutableStateOf(false) }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -134,13 +139,35 @@ fun ScanScreen(
                 points = p
                 triangles = t
                 tracking = tr
+                storedFrames = CamlidarCapture.scanFramesStored()
             },
             onCaptureState = { state ->
                 captureState = state
                 if (state == CaptureState.CAPTURING) status = null
             },
             onError = { code -> status = code },
+            onVolumeInfo = { enabled, radius, distM ->
+                volumeEnabled = enabled
+                volumeRadius = radius
+                volumeDist = distM
+            },
         )
+    }
+
+    fun reprocessAsync() {
+        if (reprocessing || exporting) {
+            return
+        }
+        reprocessing = true
+        status = s.scanReprocessRunning
+        scope.launch(Dispatchers.IO) {
+            val rc = CamlidarCapture.scanReprocess()
+            scope.launch(Dispatchers.Main) {
+                reprocessing = false
+                renderer.invalidatePreview()
+                status = if (rc == CamlidarJni.ERR_OK) s.scanReprocessDone else s.scanExportFailed
+            }
+        }
     }
 
     // GLSurfaceView requires onPause/onResume from the Activity lifecycle:
@@ -151,6 +178,7 @@ fun ScanScreen(
             setEGLContextClientVersion(2)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            renderer.attachGestures(this)
         }
     }
     DisposableEffect(cameraGranted, glView) {
@@ -230,6 +258,44 @@ fun ScanScreen(
                 text = L10n.sub3(s.scanStatsLine, "$frames", "$points", "$triangles"),
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (captureState != CaptureState.IDLE) {
+                val radiusLabel = String.format(java.util.Locale.US, "%.2f", volumeRadius)
+                val distLabel = String.format(java.util.Locale.US, "%.2f", volumeDist)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { renderer.requestAutoCenter() },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(text = s.scanVolumeRecenter)
+                    }
+                    OutlinedButton(onClick = { renderer.adjustRadius(0.9) }) {
+                        Text(text = s.scanVolumeSmaller)
+                    }
+                    OutlinedButton(onClick = { renderer.adjustRadius(1.1) }) {
+                        Text(text = s.scanVolumeLarger)
+                    }
+                }
+                Text(
+                    text = L10n.sub2(s.scanVolumeInfo, radiusLabel, distLabel),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                val canReprocess = frames > 0 && storedFrames == frames && !reprocessing && !exporting
+                Button(
+                    onClick = { reprocessAsync() },
+                    enabled = canReprocess,
+                ) {
+                    Text(text = if (reprocessing) s.scanReprocessRunning else s.scanReprocess)
+                }
+                if (frames > 0 && storedFrames < frames) {
+                    Text(
+                        text = s.scanReprocessPartial,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

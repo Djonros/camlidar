@@ -41,4 +41,25 @@ object CamlidarCapture {
      * entitlement gate, so ERR_LICENSE_REQUIRED means "export locked".
      */
     external fun scanExport(pathBytes: ByteArray, format: Int): Int
+
+    /**
+     * Sphere volume clip applied from the next fused frame. Returns a
+     * CoreError code (invalid radius, no session).
+     */
+    external fun scanSetVolume(
+        enabled: Boolean,
+        cx: Double,
+        cy: Double,
+        cz: Double,
+        radius: Double,
+    ): Int
+
+    /** Number of in-memory frames kept for reprocess (may be < frames fused). */
+    external fun scanFramesStored(): Long
+
+    /**
+     * Rebuilds the fusion session and replays stored frames with the current
+     * volume. Holds the fusion mutex for the whole replay (same as export).
+     */
+    external fun scanReprocess(): Int
 }

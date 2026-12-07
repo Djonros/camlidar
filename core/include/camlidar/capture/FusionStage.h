@@ -32,6 +32,14 @@
 namespace camlidar {
 namespace capture {
 
+// Front-gate on fused world points (sphere). Disabled by default so FST2
+// checkpoints stay bit-identical: the clip is not serialized.
+struct VolumeClip {
+    bool enabled = false;
+    double center[3] = {0.0, 0.0, 0.0};
+    double radius = 0.5;
+};
+
 struct FusionOptions {
     // Depth validity window in meters (pixel filter before unprojection).
     float min_depth = 0.0f;
@@ -42,6 +50,7 @@ struct FusionOptions {
     // Drop frames whose header timestamp is older than the accepted one
     // (monotonic stream guard; 0 disables).
     std::uint64_t require_min_timestamp_ns = 0;
+    VolumeClip volume_clip{};
 };
 
 class FusionStage final : public pipeline::IPipelineStage {
@@ -50,6 +59,14 @@ public:
     static constexpr std::uint32_t kStageTypeId = 0x31535546u;
 
     explicit FusionStage(FusionOptions options) noexcept;
+
+    // Replaces the volume clip; the next decoded frame reads the new value.
+    // InvalidArgument when enabled and radius is non-positive or any field
+    // is non-finite.
+    [[nodiscard]] Result<void, Error> set_volume_clip(VolumeClip clip) noexcept;
+    [[nodiscard]] VolumeClip volume_clip() const noexcept {
+        return options_.volume_clip;
+    }
 
     [[nodiscard]] std::uint32_t stage_type_id() const noexcept override {
         return kStageTypeId;

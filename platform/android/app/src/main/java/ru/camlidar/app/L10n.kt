@@ -98,6 +98,14 @@ object L10n {
         val scanExportSaved: String,
         val scanExportCopyFailed: String,
         val scanBack: String,
+        val scanVolumeRecenter: String,
+        val scanVolumeSmaller: String,
+        val scanVolumeLarger: String,
+        val scanVolumeInfo: String,
+        val scanReprocess: String,
+        val scanReprocessRunning: String,
+        val scanReprocessDone: String,
+        val scanReprocessPartial: String,
     )
 
     fun strings(lang: Lang): Strings = when (lang) {
@@ -164,6 +172,14 @@ object L10n {
             scanExportSaved = "файл сохранён",
             scanExportCopyFailed = "не удалось сохранить файл",
             scanBack = "Назад",
+            scanVolumeRecenter = "Перецентровать",
+            scanVolumeSmaller = "−",
+            scanVolumeLarger = "+",
+            scanVolumeInfo = "r = %s м · %s м",
+            scanReprocess = "Пересчитать",
+            scanReprocessRunning = "пересчитываем облако…",
+            scanReprocessDone = "облако пересчитано",
+            scanReprocessPartial = "пересчёт недоступен — кадры не поместились в память",
         )
         Lang.EN -> Strings(
             languageLabel = "Language",
@@ -228,6 +244,14 @@ object L10n {
             scanExportSaved = "file saved",
             scanExportCopyFailed = "could not save the file",
             scanBack = "Back",
+            scanVolumeRecenter = "Recenter",
+            scanVolumeSmaller = "−",
+            scanVolumeLarger = "+",
+            scanVolumeInfo = "r = %s m · %s m",
+            scanReprocess = "Reprocess",
+            scanReprocessRunning = "reprocessing the cloud…",
+            scanReprocessDone = "cloud reprocessed",
+            scanReprocessPartial = "reprocess unavailable — frames did not fit in memory",
         )
     }
 
