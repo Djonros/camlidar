@@ -72,6 +72,16 @@ public:
         return options_.volume_clip;
     }
 
+    // Replaces the F2.9 cleanup config; build_mesh() reads the new value on
+    // the next call (the platform re-centers the components step when the
+    // scan sphere moves).
+    void set_cleanup(MeshCleanupConfig cleanup) noexcept {
+        options_.cleanup = cleanup;
+    }
+    [[nodiscard]] const MeshCleanupConfig& cleanup() const noexcept {
+        return options_.cleanup;
+    }
+
     [[nodiscard]] std::uint32_t stage_type_id() const noexcept override {
         return kStageTypeId;
     }

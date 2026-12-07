@@ -101,6 +101,21 @@ void update_filter_max_dist_for_pose_locked(
     (void)g_filter->set_max_dist(max_dist);
 }
 
+// Keeps the F2.9 components step anchored on the scan sphere: scanStart
+// seeds the center, scanSetVolume re-centers it when the sphere moves. The
+// live stage reads the config in build_mesh(); scanReprocess reads
+// g_options, so both copies are refreshed here. Callers hold g_fusion_mutex.
+void update_cleanup_center_locked() {
+    auto cleanup = g_options.cleanup;
+    cleanup.center[0] = g_volume.center[0];
+    cleanup.center[1] = g_volume.center[1];
+    cleanup.center[2] = g_volume.center[2];
+    g_options.cleanup = cleanup;
+    if (g_fusion != nullptr) {
+        g_fusion->set_cleanup(cleanup);
+    }
+}
+
 void clear_stored_frames() {
     g_frames.clear();
     g_frames_bytes = 0;
@@ -156,6 +171,25 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.min_depth = 0.3f;
     options.max_depth = kAppMaxDepthM;
     options.max_depth_step = 0.35f;
+    // F2.9 cleanup, every step on for the live build. The components step
+    // keeps the mesh piece holding the scan sphere center; outliers drop
+    // vertices 2 sigma past the mean neighbour distance; fins/shells remove
+    // the screen-space meshing artifacts; smoothing runs 2 masked passes.
+    options.cleanup.components_enabled = true;
+    options.cleanup.center[0] = g_volume.center[0];
+    options.cleanup.center[1] = g_volume.center[1];
+    options.cleanup.center[2] = g_volume.center[2];
+    options.cleanup.min_component_area = 0.0005;
+    options.cleanup.outliers_enabled = true;
+    options.cleanup.outlier_neighbors = 16;
+    options.cleanup.outlier_sigma_factor = 2.0;
+    options.cleanup.fins_enabled = true;
+    options.cleanup.max_aspect_ratio = 20.0;
+    options.cleanup.shells_enabled = true;
+    options.cleanup.min_shell_thickness = 0.002;
+    options.cleanup.smoothing_enabled = true;
+    options.cleanup.smoothing_iterations = 2;
+    options.cleanup.max_dihedral_deg = 60.0;
     g_options = options;
     clear_stored_frames();
     if (g_filter != nullptr) {
@@ -408,6 +442,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetVolume(JNIEnv* /*env*/, jobject /*th
     if (!set) {
         return error_code(set.error());
     }
+    // F2.9: the components step follows the scan sphere.
+    update_cleanup_center_locked();
     // F5.6 [F2.8]: re-derive the filter's range ceiling from the new
     // sphere; the next frame re-narrows it with the actual camera pose.
     update_filter_max_dist_locked();

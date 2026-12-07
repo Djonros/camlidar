@@ -615,7 +615,7 @@ class ScanRenderer(
             if (frameBytes.size < total) {
                 frameBytes = ByteArray(total)
             }
-            val trackingCode = when (camera.trackingState) {
+            val trackingCode = when (frame.camera.trackingState) {
                 TrackingState.TRACKING -> Cdf2Codec.TRACKING_NORMAL
                 TrackingState.PAUSED -> Cdf2Codec.TRACKING_PAUSED
                 else -> Cdf2Codec.TRACKING_LIMITED
