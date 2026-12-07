@@ -69,16 +69,6 @@ void wr_f64le(std::uint8_t* out, double v) noexcept {
     }
 }
 
-double rd_f64le(const std::uint8_t* in) noexcept {
-    std::uint64_t bits = 0;
-    for (int i = 0; i < 8; ++i) {
-        bits |= static_cast<std::uint64_t>(in[i]) << (8 * i);
-    }
-    double v = 0.0;
-    std::memcpy(&v, &bits, sizeof(v));
-    return v;
-}
-
 // Rotation around +Y: x' = cos*x + sin*z, z' = -sin*x + cos*z (the Eigen
 // AngleAxis convention used by the pose matrices).
 Eigen::Vector2d rot_y_xz(const Eigen::Vector2d& xz, double sin_a, double cos_a) noexcept {
@@ -197,21 +187,21 @@ Result<void, Error> TurntableStage::process_frame() {
     for (std::uint32_t y = 0; y < h.height; y += stride) {
         for (std::uint32_t x = 0; x < h.width; x += stride) {
             const std::size_t i = static_cast<std::size_t>(y) * h.width + x;
-            const float d = depth_scratch_[i];
-            if (!(d > 0.0f) || !std::isfinite(d)) {
+            const double d = static_cast<double>(depth_scratch_[i]);
+            if (!(d > 0.0) || !std::isfinite(d)) {
                 continue;
             }
             const std::size_t il = x > 0 ? i - 1 : i;
             const std::size_t ir = x + 1 < h.width ? i + 1 : i;
             const std::size_t iu = y > 0 ? i - h.width : i;
             const std::size_t id = y + 1 < h.height ? i + h.width : i;
-            const float dl = depth_scratch_[il];
-            const float dr = depth_scratch_[ir];
-            const float du = depth_scratch_[iu];
-            const float dd = depth_scratch_[id];
-            const bool lateral_ok = dl > 0.0f && dr > 0.0f && std::isfinite(dl) &&
+            const double dl = static_cast<double>(depth_scratch_[il]);
+            const double dr = static_cast<double>(depth_scratch_[ir]);
+            const double du = static_cast<double>(depth_scratch_[iu]);
+            const double dd = static_cast<double>(depth_scratch_[id]);
+            const bool lateral_ok = dl > 0.0 && dr > 0.0 && std::isfinite(dl) &&
                                     std::isfinite(dr) && il != i && ir != i;
-            const bool vertical_ok = du > 0.0f && dd > 0.0f && std::isfinite(du) &&
+            const bool vertical_ok = du > 0.0 && dd > 0.0 && std::isfinite(du) &&
                                      std::isfinite(dd) && iu != i && id != i;
             if (!lateral_ok || !vertical_ok) {
                 continue;
@@ -220,27 +210,27 @@ Result<void, Error> TurntableStage::process_frame() {
                                              h.intrinsics.fx,
                                          (static_cast<double>(y) - h.intrinsics.cy) * d /
                                              h.intrinsics.fy,
-                                         static_cast<double>(d));
+                                         d);
             const Eigen::Vector3d right((static_cast<double>(x + 1) - h.intrinsics.cx) * dr /
                                             h.intrinsics.fx,
                                         (static_cast<double>(y) - h.intrinsics.cy) * dr /
                                             h.intrinsics.fy,
-                                        static_cast<double>(dr));
+                                        dr);
             const Eigen::Vector3d left((static_cast<double>(x - 1) - h.intrinsics.cx) * dl /
                                            h.intrinsics.fx,
                                        (static_cast<double>(y) - h.intrinsics.cy) * dl /
                                            h.intrinsics.fy,
-                                       static_cast<double>(dl));
+                                       dl);
             const Eigen::Vector3d down((static_cast<double>(x) - h.intrinsics.cx) * dd /
                                            h.intrinsics.fx,
                                        (static_cast<double>(y + 1) - h.intrinsics.cy) * dd /
                                            h.intrinsics.fy,
-                                       static_cast<double>(dd));
+                                       dd);
             const Eigen::Vector3d up((static_cast<double>(x) - h.intrinsics.cx) * du /
                                          h.intrinsics.fx,
                                      (static_cast<double>(y - 1) - h.intrinsics.cy) * du /
                                          h.intrinsics.fy,
-                                     static_cast<double>(du));
+                                     du);
             Eigen::Vector3d n_cam = (right - left).cross(down - up);
             const double n_len = n_cam.norm();
             if (!(n_len > 1e-12)) {
