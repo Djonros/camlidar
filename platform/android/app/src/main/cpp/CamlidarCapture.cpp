@@ -1,4 +1,4 @@
-#include <jni.h>
+﻿#include <jni.h>
 
 #include <array>
 #include <cmath>
@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "camlidar/capture/DepthFilterStage.h"
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
 #include "camlidar/export/ObjWriter.h"
@@ -26,6 +27,18 @@ camlidar::capture::FusionStage* g_fusion = nullptr;
 std::mutex g_fusion_mutex;
 camlidar::capture::FusionOptions g_options{};
 
+// F2.8 depth preprocessing: frames enter the filter first (CDF3), the
+// emitted CDF2 feeds the fusion stage. Same mutex discipline as g_fusion.
+camlidar::capture::DepthFilterStage* g_filter = nullptr;
+camlidar::capture::DepthFilterConfig g_filter_config{};
+
+// App range ceiling matching FusionOptions.max_depth; the volume hook
+// below narrows max_dist per frame when the sphere is enabled.
+constexpr float kAppMaxDepthM = 8.0f;
+// F5.6 [F2.8] margin: the sphere's far side must stay inside the range
+// window no matter where the camera is.
+constexpr double kVolumeMaxDistMarginM = 0.2;
+
 // Last error code from the most recent scan JNI call (CoreError values).
 jint g_last_error = 0;
 
@@ -43,6 +56,50 @@ std::vector<std::vector<std::uint8_t>> g_frames;
 std::size_t g_frames_bytes = 0;
 std::uint64_t g_frames_dropped = 0;
 camlidar::capture::VolumeClip g_volume{};
+
+// Updates the per-frame range ceiling from the volume sphere (F5.6
+// [F2.8]): max_dist = dist(camera, center) + radius + margin, clamped to
+// the app ceiling. Disabled volume restores the plain ceiling. Callers
+// hold g_fusion_mutex.
+void update_filter_max_dist_locked() {
+    if (g_filter == nullptr) {
+        return;
+    }
+    double max_dist = static_cast<double>(kAppMaxDepthM);
+    if (g_volume.enabled) {
+        // The pose is not known here (it arrives per frame): use the sphere
+        // center distance plus radius from the origin as a conservative
+        // base; scanAddFrame re-narrows with the real camera distance.
+        const double d0 = std::sqrt(g_volume.center[0] * g_volume.center[0] +
+                                    g_volume.center[1] * g_volume.center[1] +
+                                    g_volume.center[2] * g_volume.center[2]);
+        max_dist = d0 + g_volume.radius + kVolumeMaxDistMarginM;
+    }
+    if (max_dist < static_cast<double>(g_filter->config().min_dist)) {
+        max_dist = static_cast<double>(g_filter->config().min_dist) + 0.01;
+    }
+    (void)g_filter->set_max_dist(max_dist);
+}
+
+// Per-frame max_dist from the actual camera pose (scanAddFrame path).
+void update_filter_max_dist_for_pose_locked(
+    const Eigen::Vector3d& camera_translation) {
+    if (g_filter == nullptr) {
+        return;
+    }
+    double max_dist = static_cast<double>(kAppMaxDepthM);
+    if (g_volume.enabled) {
+        const double dx = g_volume.center[0] - camera_translation.x();
+        const double dy = g_volume.center[1] - camera_translation.y();
+        const double dz = g_volume.center[2] - camera_translation.z();
+        max_dist = std::sqrt(dx * dx + dy * dy + dz * dz) + g_volume.radius +
+                   kVolumeMaxDistMarginM;
+    }
+    if (max_dist < static_cast<double>(g_filter->config().min_dist)) {
+        max_dist = static_cast<double>(g_filter->config().min_dist) + 0.01;
+    }
+    (void)g_filter->set_max_dist(max_dist);
+}
 
 void clear_stored_frames() {
     g_frames.clear();
@@ -97,12 +154,22 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     // geometry instead of rejecting most of it.
     camlidar::capture::FusionOptions options;
     options.min_depth = 0.3f;
-    options.max_depth = 8.0f;
+    options.max_depth = kAppMaxDepthM;
     options.max_depth_step = 0.35f;
     g_options = options;
     clear_stored_frames();
+    if (g_filter != nullptr) {
+        delete g_filter;
+        g_filter = nullptr;
+    }
+    g_filter = new (std::nothrow) camlidar::capture::DepthFilterStage(g_filter_config);
+    if (g_filter == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 1});
+    }
     g_fusion = new (std::nothrow) camlidar::capture::FusionStage(options);
     if (g_fusion == nullptr) {
+        delete g_filter;
+        g_filter = nullptr;
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 0});
     }
     auto clip = g_fusion->set_volume_clip(g_volume);
@@ -126,6 +193,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanStop(JNIEnv* /*env*/, jobject /*thiz*/)
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     delete g_fusion;
     g_fusion = nullptr;
+    delete g_filter;
+    g_filter = nullptr;
 }
 
 JNIEXPORT void JNICALL
@@ -133,13 +202,16 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     delete g_fusion;
     g_fusion = nullptr;
+    delete g_filter;
+    g_filter = nullptr;
     g_max_cloud_points = 0;
     g_last_error = 0;
     clear_stored_frames();
 }
 
-// Feeds one CDF2-encoded frame into the fusion stage. Returns a CoreError
-// code; scanGetLastError returns the same value for the status line.
+// Feeds one CDF3-encoded frame (F2.8) into the depth filter; the emitted
+// CDF2 feeds the fusion stage. Returns a CoreError code; scanGetLastError
+// returns the same value for the status line.
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
                                                   jbyteArray frame_bytes, jint length) {
@@ -153,9 +225,26 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     // Pointer checks belong under the mutex: a null-check racing scanReset
     // from the main thread is formally a data race (UB).
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
-    if (g_fusion == nullptr) {
+    if (g_fusion == nullptr || g_filter == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
     }
+
+    // F5.6 [F2.8]: narrow the range ceiling from this frame's camera pose
+    // before the filter runs. A malformed header skips the pose narrow and
+    // surfaces as a filter error below.
+    {
+        const std::uint8_t* raw = reinterpret_cast<const std::uint8_t*>(bytes.data());
+        if (n >= camlidar::capture::kFrameHeaderBytes &&
+            std::memcmp(raw, camlidar::capture::kCdf3Magic.data(),
+                        camlidar::capture::kCdf3Magic.size()) == 0) {
+            auto cdf3 = camlidar::capture::peek_cdf3_header(raw, static_cast<std::size_t>(n));
+            if (cdf3.is_ok()) {
+                update_filter_max_dist_for_pose_locked(
+                    cdf3.value().header.camera_pose.translation);
+            }
+        }
+    }
+
     // Budget cap: stop fusing before the cloud outgrows the memory
     // budget; the caller surfaces OutOfMemory through the status line.
     if (g_max_cloud_points != 0 &&
@@ -164,7 +253,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     }
     maybe_store_frame(reinterpret_cast<const std::uint8_t*>(bytes.data()),
                       static_cast<std::size_t>(n));
-    auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+    auto status = g_filter->process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.data()),
         static_cast<std::size_t>(n),
         0,
@@ -173,6 +262,16 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     if (!status) {
         return error_code(status.error());
     }
+    auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+        reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
+        g_filter->filtered_bytes().size(),
+        0,
+        1,
+    });
+    if (!fused) {
+        return error_code(fused.error());
+    }
+    static_cast<void>(g_filter->take_filtered_bytes());
     return ok();
 }
 
@@ -309,6 +408,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetVolume(JNIEnv* /*env*/, jobject /*th
     if (!set) {
         return error_code(set.error());
     }
+    // F5.6 [F2.8]: re-derive the filter's range ceiling from the new
+    // sphere; the next frame re-narrows it with the actual camera pose.
+    update_filter_max_dist_locked();
     return ok();
 }
 
@@ -328,15 +430,24 @@ Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*th
     if (neu == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 3});
     }
+    auto* neu_filter = new (std::nothrow) camlidar::capture::DepthFilterStage(g_filter_config);
+    if (neu_filter == nullptr) {
+        delete neu;
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 4});
+    }
     auto clip = neu->set_volume_clip(g_volume);
     if (!clip) {
         delete neu;
+        delete neu_filter;
         return error_code(clip.error());
     }
+    delete g_filter;
+    g_filter = neu_filter;
     delete g_fusion;
     g_fusion = neu;
     for (const auto& frame : g_frames) {
-        auto status = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+        // Replay through the depth filter exactly like live capture.
+        auto status = g_filter->process_chunk(camlidar::pipeline::ChunkView{
             reinterpret_cast<const std::byte*>(frame.data()),
             frame.size(),
             0,
@@ -345,6 +456,16 @@ Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*th
         if (!status) {
             return error_code(status.error());
         }
+        auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
+            g_filter->filtered_bytes().size(),
+            0,
+            1,
+        });
+        if (!fused) {
+            return error_code(fused.error());
+        }
+        static_cast<void>(g_filter->take_filtered_bytes());
     }
     return ok();
 }

@@ -26,6 +26,7 @@
 #include "camlidar/Error.h"
 #include "camlidar/Result.h"
 #include "camlidar/capture/DepthUnprojector.h"
+#include "camlidar/capture/MeshCleanup.h"
 #include "camlidar/geometry/Mesh.h"
 #include "camlidar/pipeline/IPipelineStage.h"
 
@@ -51,6 +52,9 @@ struct FusionOptions {
     // (monotonic stream guard; 0 disables).
     std::uint64_t require_min_timestamp_ns = 0;
     VolumeClip volume_clip{};
+    // F2.9 post-processing applied by build_mesh() (all flags off ->
+    // bit-identical output; the default keeps FST2 replay equivalence).
+    MeshCleanupConfig cleanup{};
 };
 
 class FusionStage final : public pipeline::IPipelineStage {

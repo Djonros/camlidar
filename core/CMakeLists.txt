@@ -14,6 +14,8 @@ add_library(camlidar_core STATIC
     src/DepthUnprojector.cpp
     src/ScreenSpaceMesher.cpp
     src/FusionStage.cpp
+    src/DepthFilterStage.cpp
+    src/MeshCleanup.cpp
 )
 
 if(WIN32)

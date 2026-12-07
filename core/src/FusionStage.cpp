@@ -319,6 +319,13 @@ geometry::Mesh FusionStage::build_mesh() const {
     for (std::size_t t = 0; t < triangles_.size(); t += 3) {
         mesh.add_triangle(triangles_[t + 0], triangles_[t + 1], triangles_[t + 2]);
     }
+    // F2.9 post-processing; all flags off leaves the mesh untouched.
+    const MeshCleanupConfig& cleanup = options_.cleanup;
+    if (cleanup.components_enabled || cleanup.outliers_enabled ||
+        cleanup.shells_enabled || cleanup.fins_enabled ||
+        (cleanup.smoothing_enabled && cleanup.smoothing_iterations > 0)) {
+        (void)MeshCleanup::apply(cleanup, mesh);
+    }
     return mesh;
 }
 

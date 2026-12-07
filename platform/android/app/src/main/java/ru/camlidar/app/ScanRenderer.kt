@@ -611,11 +611,18 @@ class ScanRenderer(
             framesSinceFused = 0
 
             val header = buildHeader(width, height, k, corePose, image.timestamp)
-            val total = Cdf2Codec.frameSize(width, height)
+            val total = Cdf2Codec.frameSizeCdf3(width, height, false)
             if (frameBytes.size < total) {
                 frameBytes = ByteArray(total)
             }
-            Cdf2Codec.encode(header, depthMeters, pixels, frameBytes)
+            val trackingCode = when (camera.trackingState) {
+                TrackingState.TRACKING -> Cdf2Codec.TRACKING_NORMAL
+                TrackingState.PAUSED -> Cdf2Codec.TRACKING_PAUSED
+                else -> Cdf2Codec.TRACKING_LIMITED
+            }
+            // ARCore AUTOMATIC depth mode exposes no confidence map; the
+            // confidence gate (F2.8) then passes every pixel.
+            Cdf2Codec.encodeCdf3(header, depthMeters, pixels, trackingCode, null, frameBytes)
 
             // Surface fusion failures (OOM, cancelled session, bad frame)
             // instead of silently counting "captured" frames forever.
@@ -1084,13 +1091,30 @@ class ScanRenderer(
     }
 }
 
-/** CDF2 constants mirrored from core capture/FrameCodec.h. */
+/** CDF2/CDF3 constants mirrored from core capture/FrameCodec.h and
+ * capture/DepthFilterStage.h (F2.8). */
 object Cdf2Codec {
     val MAGIC = byteArrayOf('C'.code.toByte(), 'D'.code.toByte(), 'F'.code.toByte(), '2'.code.toByte())
+    val MAGIC_CDF3 = byteArrayOf('D'.code.toByte(), 'F'.code.toByte(), 'C'.code.toByte(), '1'.code.toByte())
     const val SOURCE_ARCORE_DEPTH = 2 // geometry::DepthSource::AresCoreDepth
+
+    // CDF3 header flags (offset 28): bit0 = confidence plane present,
+    // bits 8..15 = TrackingState code (0 = Normal).
+    const val FLAG_HAS_CONFIDENCE = 1
+    const val FLAG_TRACKING_SHIFT = 8
+
+    // TrackingState codes mirrored from capture/DepthFilterStage.h.
+    const val TRACKING_NORMAL = 0
+    const val TRACKING_LIMITED = 1
+    const val TRACKING_PAUSED = 2
+    const val TRACKING_NOT_AVAILABLE = 3
 
     /** Full CDF2 frame size in bytes: 128-byte header + width*height f32. */
     fun frameSize(width: Int, height: Int): Int = 128 + width * height * 4
+
+    /** Full CDF3 frame size: CDF2 plus the optional u8 confidence plane. */
+    fun frameSizeCdf3(width: Int, height: Int, withConfidence: Boolean): Int =
+        frameSize(width, height) + if (withConfidence) width * height else 0
 
     /** Writes pixels into out at offset 128 (float32 LE, meters). */
     fun encode(header: ByteArray, depthMeters: FloatArray, pixels: Int, out: ByteArray) {
@@ -1098,5 +1122,36 @@ object Cdf2Codec {
         val pixelBuf = ByteBuffer.wrap(out, 128, pixels * 4).order(ByteOrder.LITTLE_ENDIAN)
         val asFloat = pixelBuf.asFloatBuffer()
         asFloat.put(depthMeters, 0, pixels)
+    }
+
+    /**
+     * Builds the CDF3 byte frame: patched header (magic + flags), depth
+     * plane, optional confidence plane. confidence may be null.
+     */
+    fun encodeCdf3(
+        header: ByteArray,
+        depthMeters: FloatArray,
+        pixels: Int,
+        trackingCode: Int,
+        confidence: ByteArray?,
+        out: ByteArray,
+    ) {
+        System.arraycopy(header, 0, out, 0, 128)
+        // Patch magic and flags in place (header[0..3] magic, [28..31] flags).
+        out[0] = MAGIC_CDF3[0]; out[1] = MAGIC_CDF3[1]
+        out[2] = MAGIC_CDF3[2]; out[3] = MAGIC_CDF3[3]
+        var flags = 0
+        if (confidence != null) {
+            flags = flags or FLAG_HAS_CONFIDENCE
+        }
+        flags = flags or ((trackingCode and 0xFF) shl FLAG_TRACKING_SHIFT)
+        val flagBuf = ByteBuffer.wrap(out, 28, 4).order(ByteOrder.LITTLE_ENDIAN)
+        flagBuf.putInt(flags)
+        val pixelBuf = ByteBuffer.wrap(out, 128, pixels * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val asFloat = pixelBuf.asFloatBuffer()
+        asFloat.put(depthMeters, 0, pixels)
+        if (confidence != null) {
+            System.arraycopy(confidence, 0, out, 128 + pixels * 4, pixels)
+        }
     }
 }

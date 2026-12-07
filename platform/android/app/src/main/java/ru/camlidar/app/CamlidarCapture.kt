@@ -21,7 +21,11 @@ object CamlidarCapture {
     /** Full reset: session + last error. */
     external fun scanReset()
 
-    /** Feeds one CDF2-encoded frame; [length] bytes from the front. */
+    /**
+     * Feeds one CDF3-encoded frame (F2.8: "DFC1" magic; depth + optional
+     * confidence plane + tracking state in header flags). The depth filter
+     * emits CDF2 into the fusion stage. [length] bytes from the front.
+     */
     external fun scanAddFrame(frameBytes: ByteArray, length: Int): Int
 
     /** [framesFused, pointCount, triangleCount] or null before scanStart. */
