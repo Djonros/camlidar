@@ -191,6 +191,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.cleanup.smoothing_iterations = 2;
     options.cleanup.max_dihedral_deg = 60.0;
     g_options = options;
+    // F2.8 temporal median (opt-in): the live laptop scan came out mushy
+    // under depth-from-motion noise; averaging 3 raw frames cancels the
+    // flicker. Bypassed above 0.5 m/s so fast pans stay responsive.
+    g_filter_config.temporal_median_enabled = true;
     clear_stored_frames();
     if (g_filter != nullptr) {
         delete g_filter;

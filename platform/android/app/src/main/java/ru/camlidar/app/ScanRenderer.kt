@@ -16,6 +16,7 @@ import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
 import com.google.ar.core.exceptions.NotTrackingException
+import com.google.ar.core.exceptions.NotYetAvailableException
 import com.google.ar.core.exceptions.TextureNotSetException
 import com.google.ar.core.exceptions.UnavailableApkTooOldException
 import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
@@ -105,7 +106,13 @@ class ScanRenderer(
     // Capture-side reusable buffers (GL thread only).
     private var depthMeters: FloatArray = FloatArray(0)
     private var frameBytes: ByteArray = ByteArray(0)
+    private var confidenceBytes: ByteArray = ByteArray(0)
     private var lastDepthMm: IntArray = IntArray(0)
+
+    // Depth mode of the live session (GL thread only): true = RAW_DEPTH
+    // with a confidence plane (Google raw-depth recipe); false = AUTOMATIC
+    // fallback without confidence - the F2.8 confidence gate passes all.
+    private var rawDepthMode = false
     private var lastDepthW = 0
     private var lastDepthH = 0
     private var lastIntrinsics = DoubleArray(4)
@@ -196,14 +203,14 @@ class ScanRenderer(
         }
         val s: Session = try {
             val fresh = Session(context)
-            if (fresh.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                val config = fresh.config
-                config.depthMode = Config.DepthMode.AUTOMATIC
-                fresh.configure(config)
-            } else {
-                postErrorOnce("depth_mode_unsupported")
-                return
-            }
+            // Google raw-depth recipe (3D reconstruction): raw depth carries
+            // higher per-pixel accuracy plus a confidence map; AUTOMATIC
+            // smooths and interpolates, which mushed the laptop scan.
+            rawDepthMode = fresh.isDepthModeSupported(Config.DepthMode.RAW_DEPTH)
+            val config = fresh.config
+            config.depthMode =
+                if (rawDepthMode) Config.DepthMode.RAW_DEPTH else Config.DepthMode.AUTOMATIC
+            fresh.configure(config)
             fresh
         } catch (e: Exception) {
             scheduleRetry()
@@ -540,8 +547,22 @@ class ScanRenderer(
     // ---- capture ----
 
     private fun sampleAndMaybeFuse(frame: Frame) {
-        val depth: Image = frame.acquireDepthImage16Bits()
+        // Raw depth carries holes (confidence 0): keep them as 0 mm, the
+        // fusion stage skips them and the temporal median handles the
+        // remainder. AUTOMATIC never leaves holes, so this path is shared.
+        val depth: Image = try {
+            if (rawDepthMode) frame.acquireRawDepthImage16Bits() else frame.acquireDepthImage16Bits()
+        } catch (e: NotYetAvailableException) {
+            return
+        }
         depth.use { image ->
+            // Reprojection guard from the raw-depth docs: a raw depth image
+            // whose timestamp differs from the frame is a reprojection of
+            // old depth data reprojected onto the current pose - fusing it
+            // would smear geometry across moved surfaces.
+            if (rawDepthMode && image.timestamp != frame.timestamp) {
+                return
+            }
             val width = image.width
             val height = image.height
             val plane = image.planes[0]
@@ -591,6 +612,28 @@ class ScanRenderer(
             lastIntrinsics = k
             lastCorePose = corePose.copyOf()
 
+            // Raw Depth confidence plane (Y8): feeds the F2.8 confidence
+            // gate in DepthFilterStage; AUTOMATIC has none, the gate then
+            // passes every pixel.
+            var confidence: ByteArray? = null
+            if (rawDepthMode) {
+                try {
+                    frame.acquireRawDepthConfidenceImage().use { confImage ->
+                        val pixels2 = confImage.width * confImage.height
+                        if (pixels2 == pixels) {
+                            if (confidenceBytes.size < pixels) {
+                                confidenceBytes = ByteArray(pixels)
+                            }
+                            val cb = confImage.planes[0].buffer
+                            cb.position(0)
+                            cb.get(confidenceBytes, 0, pixels)
+                        }
+                    }
+                } catch (e: NotYetAvailableException) {
+                    // No confidence this frame: gate passes all pixels.
+                }
+            }
+
             if (pendingAutoCenter) {
                 applyAutoCenter(valid)
             }
@@ -611,7 +654,8 @@ class ScanRenderer(
             framesSinceFused = 0
 
             val header = buildHeader(width, height, k, corePose, image.timestamp)
-            val total = Cdf2Codec.frameSizeCdf3(width, height, false)
+            val withConfidence = rawDepthMode && confidence != null
+            val total = Cdf2Codec.frameSizeCdf3(width, height, withConfidence)
             if (frameBytes.size < total) {
                 frameBytes = ByteArray(total)
             }
@@ -620,9 +664,7 @@ class ScanRenderer(
                 TrackingState.PAUSED -> Cdf2Codec.TRACKING_PAUSED
                 else -> Cdf2Codec.TRACKING_LIMITED
             }
-            // ARCore AUTOMATIC depth mode exposes no confidence map; the
-            // confidence gate (F2.8) then passes every pixel.
-            Cdf2Codec.encodeCdf3(header, depthMeters, pixels, trackingCode, null, frameBytes)
+            Cdf2Codec.encodeCdf3(header, depthMeters, pixels, trackingCode, confidence, frameBytes)
 
             // Surface fusion failures (OOM, cancelled session, bad frame)
             // instead of silently counting "captured" frames forever.
