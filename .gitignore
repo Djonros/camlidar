@@ -43,3 +43,6 @@ license-pub.hex
 license-priv.hex
 *.license
 *.payload
+
+# RUFP Desktop local state
+.rufp/

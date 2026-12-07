@@ -66,4 +66,12 @@ object CamlidarCapture {
      * volume. Holds the fusion mutex for the whole replay (same as export).
      */
     external fun scanReprocess(): Int
+
+    /**
+     * Turntable mode: the phone stays put, the object rotates. When
+     * enabled, the core rewrites frame poses into an orbiting virtual
+     * camera so the fusion stage sees a static object. Applies from the
+     * next frame; reprocess replays stored frames with the new mode.
+     */
+    external fun scanSetTurntable(enabled: Boolean): Int
 }

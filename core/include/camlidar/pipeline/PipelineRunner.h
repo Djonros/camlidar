@@ -17,6 +17,10 @@ namespace pipeline {
 struct PipelineRunConfig {
     std::size_t chunk_size_bytes = 1u << 20;   // 1 MiB default chunk
     std::uint32_t pause_after_chunks = 0;      // 0 = never pause by policy
+    // Checkpoint payload capacity in bytes; 0 = the runner default (4 KiB,
+    // enough for the older stages). Stages with large state (e.g. the
+    // turntable keyframe samples) must size this explicitly.
+    std::size_t checkpoint_capacity_bytes = 0;
 };
 
 struct PipelineRunOutcome {

@@ -15,6 +15,7 @@ add_library(camlidar_core STATIC
     src/ScreenSpaceMesher.cpp
     src/FusionStage.cpp
     src/DepthFilterStage.cpp
+    src/TurntableStage.cpp
     src/MeshCleanup.cpp
 )
 

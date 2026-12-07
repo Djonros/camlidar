@@ -112,5 +112,9 @@ class L10nTest {
         assertTrue(ru.scanReprocessRunning.contains("пересчит"))
         assertTrue(en.scanReprocessPartial.contains("unavailable"))
         assertTrue(ru.scanReprocessPartial.contains("недоступен"))
+        assertTrue(en.scanTurntable.contains("Turntable"))
+        assertTrue(ru.scanTurntable.contains("Карусель"))
+        assertTrue(en.scanTurntableHint.contains("turntable"))
+        assertTrue(ru.scanTurntableHint.contains("карусель"))
     }
 }

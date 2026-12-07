@@ -10,6 +10,7 @@
 #include "camlidar/capture/DepthFilterStage.h"
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
+#include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
 #include "camlidar/license/Entitlement.h"
@@ -28,9 +29,12 @@ std::mutex g_fusion_mutex;
 camlidar::capture::FusionOptions g_options{};
 
 // F2.8 depth preprocessing: frames enter the filter first (CDF3), the
-// emitted CDF2 feeds the fusion stage. Same mutex discipline as g_fusion.
+// emitted CDF2 feeds the turntable stage (pose rewrite, no-op unless
+// enabled), whose output feeds the fusion stage. Same mutex discipline.
 camlidar::capture::DepthFilterStage* g_filter = nullptr;
 camlidar::capture::DepthFilterConfig g_filter_config{};
+camlidar::capture::TurntableStage* g_turntable = nullptr;
+camlidar::capture::TurntableConfig g_turntable_config{};
 
 // App range ceiling matching FusionOptions.max_depth; the volume hook
 // below narrows max_dist per frame when the sphere is enabled.
@@ -200,8 +204,18 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
         delete g_filter;
         g_filter = nullptr;
     }
+    if (g_turntable != nullptr) {
+        delete g_turntable;
+        g_turntable = nullptr;
+    }
+    g_turntable = new (std::nothrow) camlidar::capture::TurntableStage(g_turntable_config);
+    if (g_turntable == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 2});
+    }
     g_filter = new (std::nothrow) camlidar::capture::DepthFilterStage(g_filter_config);
     if (g_filter == nullptr) {
+        delete g_turntable;
+        g_turntable = nullptr;
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 1});
     }
     g_fusion = new (std::nothrow) camlidar::capture::FusionStage(options);
@@ -233,6 +247,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanStop(JNIEnv* /*env*/, jobject /*thiz*/)
     g_fusion = nullptr;
     delete g_filter;
     g_filter = nullptr;
+    delete g_turntable;
+    g_turntable = nullptr;
 }
 
 JNIEXPORT void JNICALL
@@ -242,6 +258,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     g_fusion = nullptr;
     delete g_filter;
     g_filter = nullptr;
+    delete g_turntable;
+    g_turntable = nullptr;
     g_max_cloud_points = 0;
     g_last_error = 0;
     clear_stored_frames();
@@ -263,7 +281,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     // Pointer checks belong under the mutex: a null-check racing scanReset
     // from the main thread is formally a data race (UB).
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
-    if (g_fusion == nullptr || g_filter == nullptr) {
+    if (g_fusion == nullptr || g_filter == nullptr || g_turntable == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
     }
 
@@ -300,16 +318,28 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     if (!status) {
         return error_code(status.error());
     }
-    auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+    // Turntable pose rewrite (no-op pass-through when disabled) between the
+    // filter's CDF2 output and the fusion stage.
+    auto turned = g_turntable->process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
         g_filter->filtered_bytes().size(),
+        0,
+        1,
+    });
+    if (!turned) {
+        return error_code(turned.error());
+    }
+    static_cast<void>(g_filter->take_filtered_bytes());
+    auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+        reinterpret_cast<const std::byte*>(g_turntable->output().data()),
+        g_turntable->output().size(),
         0,
         1,
     });
     if (!fused) {
         return error_code(fused.error());
     }
-    static_cast<void>(g_filter->take_filtered_bytes());
+    static_cast<void>(g_turntable->take_output());
     return ok();
 }
 
@@ -475,18 +505,28 @@ Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*th
         delete neu;
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 4});
     }
+    auto* neu_turntable = new (std::nothrow) camlidar::capture::TurntableStage(g_turntable_config);
+    if (neu_turntable == nullptr) {
+        delete neu;
+        delete neu_filter;
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 5});
+    }
     auto clip = neu->set_volume_clip(g_volume);
     if (!clip) {
         delete neu;
         delete neu_filter;
+        delete neu_turntable;
         return error_code(clip.error());
     }
     delete g_filter;
     g_filter = neu_filter;
+    delete g_turntable;
+    g_turntable = neu_turntable;
     delete g_fusion;
     g_fusion = neu;
     for (const auto& frame : g_frames) {
-        // Replay through the depth filter exactly like live capture.
+        // Replay through the depth filter and turntable exactly like live
+        // capture.
         auto status = g_filter->process_chunk(camlidar::pipeline::ChunkView{
             reinterpret_cast<const std::byte*>(frame.data()),
             frame.size(),
@@ -496,16 +536,40 @@ Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*th
         if (!status) {
             return error_code(status.error());
         }
-        auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+        auto turned = g_turntable->process_chunk(camlidar::pipeline::ChunkView{
             reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
             g_filter->filtered_bytes().size(),
+            0,
+            1,
+        });
+        if (!turned) {
+            return error_code(turned.error());
+        }
+        static_cast<void>(g_filter->take_filtered_bytes());
+        auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(g_turntable->output().data()),
+            g_turntable->output().size(),
             0,
             1,
         });
         if (!fused) {
             return error_code(fused.error());
         }
-        static_cast<void>(g_filter->take_filtered_bytes());
+        static_cast<void>(g_turntable->take_output());
+    }
+    return ok();
+}
+
+// Enables/disables the turntable mode from the next frame. The stored
+// frames keep their original camera poses; reprocess replays them through
+// the stage with the new mode.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetTurntable(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                      jboolean enabled) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    g_turntable_config.enabled = enabled == JNI_TRUE;
+    if (g_turntable != nullptr) {
+        g_turntable->set_config(g_turntable_config);
     }
     return ok();
 }

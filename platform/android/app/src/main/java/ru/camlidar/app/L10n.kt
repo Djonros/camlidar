@@ -106,6 +106,8 @@ object L10n {
         val scanReprocessRunning: String,
         val scanReprocessDone: String,
         val scanReprocessPartial: String,
+        val scanTurntable: String,
+        val scanTurntableHint: String,
     )
 
     fun strings(lang: Lang): Strings = when (lang) {
@@ -180,6 +182,8 @@ object L10n {
             scanReprocessRunning = "пересчитываем облако…",
             scanReprocessDone = "облако пересчитано",
             scanReprocessPartial = "пересчёт недоступен — кадры не поместились в память",
+            scanTurntable = "Карусель",
+            scanTurntableHint = "карусель: телефон неподвижен, вращайте объект",
         )
         Lang.EN -> Strings(
             languageLabel = "Language",
@@ -252,6 +256,8 @@ object L10n {
             scanReprocessRunning = "reprocessing the cloud…",
             scanReprocessDone = "cloud reprocessed",
             scanReprocessPartial = "reprocess unavailable — frames did not fit in memory",
+            scanTurntable = "Turntable",
+            scanTurntableHint = "turntable: phone fixed, rotate the object instead",
         )
     }
 

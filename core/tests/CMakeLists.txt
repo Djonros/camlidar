@@ -16,6 +16,7 @@ add_executable(camlidar_core_tests
     test_fusion.cpp
     test_meshing.cpp
     test_depth_filter.cpp
+    test_turntable.cpp
     test_mesh_cleanup.cpp
 )
 

@@ -69,6 +69,7 @@ fun ScanScreen(
     var volumeRadius by remember { mutableStateOf(ArCoreMath.VOLUME_DEFAULT_RADIUS) }
     var volumeDist by remember { mutableStateOf(0.0) }
     var reprocessing by remember { mutableStateOf(false) }
+    var turntable by remember { mutableStateOf(false) }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -264,6 +265,7 @@ fun ScanScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
                     OutlinedButton(
                         onClick = { renderer.requestAutoCenter() },
@@ -282,6 +284,26 @@ fun ScanScreen(
                     text = L10n.sub2(s.scanVolumeInfo, radiusLabel, distLabel),
                     style = MaterialTheme.typography.bodySmall,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    androidx.compose.material3.Switch(
+                        checked = turntable,
+                        onCheckedChange = { checked ->
+                            turntable = checked
+                            renderer.setTurntableMode(checked)
+                        },
+                    )
+                    Column {
+                        Text(text = s.scanTurntable, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = s.scanTurntableHint,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
                 val canReprocess = frames > 0 && storedFrames == frames && !reprocessing && !exporting
                 Button(
                     onClick = { reprocessAsync() },

@@ -33,6 +33,8 @@ add_library(camlidar_jni SHARED
     # F2.8/F2.9: depth filter pipeline + mesh post-processing.
     ${CAMLIDAR_CORE_DIR}/src/DepthFilterStage.cpp
     ${CAMLIDAR_CORE_DIR}/src/MeshCleanup.cpp
+    # Turntable mode: virtual camera poses from the object's rotation.
+    ${CAMLIDAR_CORE_DIR}/src/TurntableStage.cpp
     ${CAMLIDAR_CORE_DIR}/src/MemoryBudget.cpp
     ${CAMLIDAR_CORE_DIR}/src/CheckpointStore.cpp
     ${CAMLIDAR_CORE_DIR}/src/PipelineRunner.cpp

@@ -106,8 +106,12 @@ Result<PipelineRunOutcome, Error> PipelineRunner::process_from(std::uint32_t fir
     }
 
     // Persist checkpoint: runner block first, then stage state.
+    const std::size_t payload_capacity =
+        config.checkpoint_capacity_bytes != 0
+            ? config.checkpoint_capacity_bytes
+            : sizeof(RunnerState) + 4096;
     auto writer_result = CheckpointWriter::create(checkpoint_path, stage_.stage_type_id(),
-                                                  sizeof(RunnerState) + 4096);
+                                                  payload_capacity);
     Result<void, Error> write_status = make_unexpected(Error{CoreError::IoFailure, 0});
     if (auto* writer = writer_result.value_ptr()) {
         RunnerState runner_state{};

@@ -137,6 +137,13 @@ class ScanRenderer(
     @Volatile private var pendingAutoCenter = false
     @Volatile private var pendingTap: Pair<Float, Float>? = null
 
+    // Turntable mode: the phone stays put, the object rotates (v0.1.13).
+    // The core turntable stage rewrites frame poses into an orbiting
+    // virtual camera; the Kotlin keyframe gate is bypassed because the
+    // emission gate lives in the stage (measured object rotation). Written
+    // from the UI thread, read on the GL thread.
+    @Volatile private var turntableMode = false
+
     private val viewMatrix = FloatArray(16)
     private val projMatrix = FloatArray(16)
     private var haveArMvp = false
@@ -395,6 +402,19 @@ class ScanRenderer(
 
     fun requestAutoCenter() {
         pendingAutoCenter = true
+    }
+
+    /**
+     * Switches turntable mode (phone fixed, object rotates). Pushes the
+     * flag into the native session from the next frame; the Kotlin keyframe
+     * gate is bypassed in this mode (the stage owns the emission gate).
+     */
+    fun setTurntableMode(enabled: Boolean) {
+        turntableMode = enabled
+        val rc = CamlidarCapture.scanSetTurntable(enabled)
+        if (rc != CamlidarJni.ERR_OK) {
+            postErrorOnce("scan_set_turntable_failed:$rc")
+        }
     }
 
     fun adjustRadius(factor: Double) {
@@ -671,8 +691,12 @@ class ScanRenderer(
             // Keyframe gate (unbounded-growth mitigation): fuse only when
             // the camera moved far enough since the last fused frame, or
             // once every N skipped frames as a fallback so a stationary
-            // camera still refines the mesh slowly.
-            if (!poseMovedEnough(corePose) && framesSinceFused < KEYFRAME_MAX_SKIP) {
+            // camera still refines the mesh slowly. Turntable mode bypasses
+            // this gate: the camera pose is frozen, the emission gate lives
+            // in the core turntable stage (measured object rotation).
+            if (!turntableMode && !poseMovedEnough(corePose) &&
+                framesSinceFused < KEYFRAME_MAX_SKIP
+            ) {
                 framesSinceFused++
                 return@use
             }
