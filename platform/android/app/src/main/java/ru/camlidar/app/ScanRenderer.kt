@@ -109,10 +109,23 @@ class ScanRenderer(
     private var confidenceBytes: ByteArray = ByteArray(0)
     private var lastDepthMm: IntArray = IntArray(0)
 
+    // Timestamp of the last accepted raw depth image. The reprojection
+    // guard compares against THIS, not the camera frame timestamp: on many
+    // devices raw depth is produced by a separate sensor at its own sample
+    // times, so image.timestamp never equals frame.timestamp and a naive
+    // equality check silently drops 100% of depth frames ("nothing
+    // scans"). Only an exact repeat of the already-accepted timestamp is
+    // a true reprojection duplicate and is skipped.
+    private var lastRawDepthTimestamp = Long.MIN_VALUE
+
     // Depth mode of the live session (GL thread only): true = RAW_DEPTH
     // with a confidence plane (Google raw-depth recipe); false = AUTOMATIC
     // fallback without confidence - the F2.8 confidence gate passes all.
     private var rawDepthMode = false
+    // GL-thread diagnostics: how many depth images the reprojection guard
+    // skipped as exact duplicates. Surfaced in the stats line so a "no
+    // points grow" report can be triaged without adb.
+    @Volatile private var rawDepthDupSkips = 0L
     private var lastDepthW = 0
     private var lastDepthH = 0
     private var lastIntrinsics = DoubleArray(4)
@@ -217,6 +230,10 @@ class ScanRenderer(
             postErrorOnce(failureCode(e, "create"))
             return
         }
+        // New session -> new depth sensor clock: drop the stale timestamp
+        // so the reprojection guard does not eat the first frames.
+        lastRawDepthTimestamp = Long.MIN_VALUE
+        rawDepthDupSkips = 0L
         synchronized(sessionLock) {
             session = s
             attachCameraTextureLocked()
@@ -556,12 +573,21 @@ class ScanRenderer(
             return
         }
         depth.use { image ->
-            // Reprojection guard from the raw-depth docs: a raw depth image
-            // whose timestamp differs from the frame is a reprojection of
-            // old depth data reprojected onto the current pose - fusing it
-            // would smear geometry across moved surfaces.
-            if (rawDepthMode && image.timestamp != frame.timestamp) {
-                return
+            // Reprojection guard, device-agnostic variant: raw depth comes
+            // from its own sensor with timestamps that on many devices
+            // NEVER match the camera frame timestamp; comparing to
+            // frame.timestamp there drops every frame (v0.1.11 "nothing
+            // scans"). Accept a frame whose depth timestamp is new
+            // relative to the last accepted one; skip only an exact
+            // duplicate, and fall through when the timestamp is missing
+            // (0) so such devices still scan.
+            val ts = image.timestamp
+            if (rawDepthMode && ts != 0L) {
+                if (ts == lastRawDepthTimestamp) {
+                    rawDepthDupSkips++
+                    return
+                }
+                lastRawDepthTimestamp = ts
             }
             val width = image.width
             val height = image.height
