@@ -120,9 +120,23 @@ class ArCoreMathTest {
     }
 
     @Test
-    fun sphereCenterFromPoseWalksCoreForward() {
-        // Identity core pose after the X-flip: q=(1,0,0,0) maps +Z to +Z.
+    fun sphereCenterFromPoseWalksAheadOfTheView() {
+        // Identity ARCore pose composes with the X-flip into q=(1,0,0,0):
+        // a half-turn about X. The camera-space forward (0,0,1) then points
+        // along world -Z (the OpenGL camera faces -Z), so the sphere walks
+        // 0.5 m toward (0,0,-1).
         val pose = ArCoreMath.corePose(0f, 0f, 0f, 1f, 1f, 2f, 3f)
+        val c = ArCoreMath.sphereCenterFromPose(pose, 0.5)
+        assertEquals(1.0, c[0], 1e-12)
+        assertEquals(2.0, c[1], 1e-12)
+        assertEquals(2.5, c[2], 1e-12)
+    }
+
+    @Test
+    fun sphereCenterFromPoseFacesWorldPlusZWhenTheCameraDoes() {
+        // ARCore half-turn about Y (camera facing world +Z): the image
+        // forward maps to +Z and the sphere walks that way.
+        val pose = ArCoreMath.corePose(0f, 1f, 0f, 0f, 1f, 2f, 3f)
         val c = ArCoreMath.sphereCenterFromPose(pose, 0.5)
         assertEquals(1.0, c[0], 1e-12)
         assertEquals(2.0, c[1], 1e-12)
@@ -140,6 +154,8 @@ class ArCoreMathTest {
 
     @Test
     fun worldRayFromCameraRayUsesPoseTranslationAndRotation() {
+        // Identity ARCore pose (half-turn about X): origin is the camera
+        // translation; the camera-space +Z ray maps to world -Z.
         val pose = ArCoreMath.corePose(0f, 0f, 0f, 1f, 1f, 2f, 3f)
         val world = ArCoreMath.worldRayFromCameraRay(pose, doubleArrayOf(0.0, 0.0, 1.0))
         assertEquals(1.0, world[0], 1e-12)
@@ -147,7 +163,7 @@ class ArCoreMathTest {
         assertEquals(3.0, world[2], 1e-12)
         assertEquals(0.0, world[3], 1e-12)
         assertEquals(0.0, world[4], 1e-12)
-        assertEquals(1.0, world[5], 1e-12)
+        assertEquals(-1.0, world[5], 1e-12)
     }
 
     @Test
