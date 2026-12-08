@@ -10,6 +10,7 @@
 #include "camlidar/capture/DepthFilterStage.h"
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
+#include "camlidar/capture/MeshEdit.h"
 #include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
@@ -61,6 +62,78 @@ std::vector<std::vector<std::uint8_t>> g_frames;
 std::size_t g_frames_bytes = 0;
 std::uint64_t g_frames_dropped = 0;
 camlidar::capture::VolumeClip g_volume{};
+
+// Export-editing overlay (crop sphere / recenter / scale) applied by the
+// viewer reads and scanExport; the raw cloud stays untouched. Bumped on
+// every config change so the viewer can detect edits without polling.
+camlidar::capture::MeshEditConfig g_mesh_edit{};
+std::uint64_t g_mesh_edit_version = 1;
+
+// Edited-mesh cache: (frames_fused, edit version) the packed arrays below
+// were built for. The viewer and scanExport read through it, so a slider
+// drag rebuilds once per change, not once per GL frame.
+std::vector<float> g_edited_packed;
+std::vector<std::uint32_t> g_edited_indices;
+camlidar::capture::MeshEditStats g_edited_stats{};
+std::uint64_t g_edited_key = 0;
+bool g_edited_valid = false;
+
+void reset_mesh_edit_locked() {
+    g_mesh_edit = camlidar::capture::MeshEditConfig{};
+    ++g_mesh_edit_version;
+    g_edited_valid = false;
+    g_edited_packed.clear();
+    g_edited_indices.clear();
+}
+
+// Revision the edited cache is keyed on: fusion frame counter plus the
+// edit config version; a single compare covers scan progress and edits.
+std::uint64_t edited_revision_locked() {
+    const std::uint64_t frames =
+        g_fusion != nullptr
+            ? static_cast<std::uint64_t>(g_fusion->frames_fused())
+            : 0;
+    return frames * 1000003ULL + g_mesh_edit_version;
+}
+
+// Rebuilds the edited-mesh cache when the revision moved. Callers hold
+// g_fusion_mutex.
+camlidar::Error refresh_edited_cache_locked() {
+    if (g_fusion == nullptr) {
+        return camlidar::Error{camlidar::CoreError::Cancelled, 0};
+    }
+    const std::uint64_t key = edited_revision_locked();
+    if (g_edited_valid && key == g_edited_key) {
+        return camlidar::Error{};
+    }
+    camlidar::geometry::Mesh mesh = g_fusion->build_mesh();
+    auto edited = camlidar::capture::MeshEdit::apply(g_mesh_edit, mesh);
+    if (!edited) {
+        return edited.error();
+    }
+    g_edited_stats = edited.value();
+    const std::size_t count = mesh.vertex_count();
+    g_edited_packed.resize(count * 6);
+    for (std::size_t i = 0; i < count; ++i) {
+        const Eigen::Vector3f& p = mesh.vertices()[i].position;
+        const Eigen::Vector3f& n = mesh.vertices()[i].normal;
+        g_edited_packed[i * 6 + 0] = p.x();
+        g_edited_packed[i * 6 + 1] = p.y();
+        g_edited_packed[i * 6 + 2] = p.z();
+        g_edited_packed[i * 6 + 3] = n.x();
+        g_edited_packed[i * 6 + 4] = n.y();
+        g_edited_packed[i * 6 + 5] = n.z();
+    }
+    const std::size_t tris = mesh.triangle_count() * 3;
+    if (tris > 0) {
+        g_edited_indices.assign(mesh.indices(), mesh.indices() + tris);
+    } else {
+        g_edited_indices.clear();
+    }
+    g_edited_key = key;
+    g_edited_valid = true;
+    return camlidar::Error{};
+}
 
 // Updates the per-frame range ceiling from the volume sphere (F5.6
 // [F2.8]): max_dist = dist(camera, center) + radius + margin, clamped to
@@ -201,6 +274,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     // flicker. Bypassed above 0.5 m/s so fast pans stay responsive.
     g_filter_config.temporal_median_enabled = true;
     clear_stored_frames();
+    reset_mesh_edit_locked();
     if (g_filter != nullptr) {
         delete g_filter;
         g_filter = nullptr;
@@ -411,6 +485,120 @@ Java_ru_camlidar_app_CamlidarCapture_scanMeshIndices(JNIEnv* env, jobject /*thiz
     return out;
 }
 
+// Configures the export-edit overlay: crop sphere (only when crop_enabled),
+// recenter to the bbox center, uniform scale. InvalidArgument on a
+// non-positive/non-finite radius or a non-finite/non-positive scale factor
+// with the flag on. Applies from the next viewer read / export; returns a
+// CoreError code.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetMeshEdit(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean crop_enabled, jdouble cx,
+    jdouble cy, jdouble cz, jdouble radius, jboolean recenter_enabled,
+    jboolean scale_enabled, jdouble scale_factor) {
+    if (crop_enabled == JNI_TRUE &&
+        (!(radius > 0.0) || !std::isfinite(radius) || !std::isfinite(cx) ||
+         !std::isfinite(cy) || !std::isfinite(cz))) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
+    }
+    if (scale_enabled == JNI_TRUE &&
+        (!std::isfinite(scale_factor) || !(scale_factor > 0.0))) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 1});
+    }
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    g_mesh_edit.crop_enabled = crop_enabled == JNI_TRUE;
+    g_mesh_edit.crop_center[0] = cx;
+    g_mesh_edit.crop_center[1] = cy;
+    g_mesh_edit.crop_center[2] = cz;
+    g_mesh_edit.crop_radius = radius;
+    g_mesh_edit.recenter_enabled = recenter_enabled == JNI_TRUE;
+    g_mesh_edit.scale_enabled = scale_enabled == JNI_TRUE;
+    g_mesh_edit.scale_factor = scale_factor;
+    ++g_mesh_edit_version;
+    g_edited_valid = false;
+    return ok();
+}
+
+// [version, cropDroppedTris, recenteredVerts, scaledVerts, editedPoints,
+// editedTriangles] for the viewer status; version monotonically grows on
+// every edit-config change. Null before scanStart.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshEditInfo(JNIEnv* env,
+                                                      jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    auto refreshed = refresh_edited_cache_locked();
+    jlong info[6];
+    if (refreshed.code != camlidar::CoreError::None) {
+        info[0] = static_cast<jlong>(g_mesh_edit_version);
+        info[1] = 0;
+        info[2] = 0;
+        info[3] = 0;
+        info[4] = 0;
+        info[5] = 0;
+    } else {
+        info[0] = static_cast<jlong>(g_mesh_edit_version);
+        info[1] = static_cast<jlong>(g_edited_stats.crop_triangles_dropped);
+        info[2] = static_cast<jlong>(g_edited_stats.recentered_vertices);
+        info[3] = static_cast<jlong>(g_edited_stats.scaled_vertices);
+        info[4] = static_cast<jlong>(g_edited_packed.size() / 6);
+        info[5] = static_cast<jlong>(g_edited_indices.size() / 3);
+    }
+    jlongArray out = env->NewLongArray(6);
+    env->SetLongArrayRegion(out, 0, 6, info);
+    return out;
+}
+
+// Packed float32 [x,y,z,nx,ny,nz] stream of the EDITED mesh (the exact
+// bytes scanExport writes). Null before scanStart; empty while the edited
+// mesh is empty.
+JNIEXPORT jfloatArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshEditedVertices(JNIEnv* env,
+                                                            jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    auto refreshed = refresh_edited_cache_locked();
+    if (refreshed.code != camlidar::CoreError::None) {
+        return nullptr;
+    }
+    jfloatArray out =
+        env->NewFloatArray(static_cast<jsize>(g_edited_packed.size()));
+    if (!g_edited_packed.empty()) {
+        env->SetFloatArrayRegion(out, 0,
+                                 static_cast<jsize>(g_edited_packed.size()),
+                                 g_edited_packed.data());
+    }
+    return out;
+}
+
+// Flat triangle indices (3 per face) of the EDITED mesh.
+JNIEXPORT jintArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshEditedIndices(JNIEnv* env,
+                                                           jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return nullptr;
+    }
+    auto refreshed = refresh_edited_cache_locked();
+    if (refreshed.code != camlidar::CoreError::None) {
+        return nullptr;
+    }
+    jintArray out =
+        env->NewIntArray(static_cast<jsize>(g_edited_indices.size()));
+    if (!g_edited_indices.empty()) {
+        std::vector<jint> indices(g_edited_indices.size());
+        for (std::size_t i = 0; i < g_edited_indices.size(); ++i) {
+            indices[i] = static_cast<jint>(g_edited_indices[i]);
+        }
+        env->SetIntArrayRegion(out, 0, static_cast<jsize>(indices.size()),
+                               indices.data());
+    }
+    return out;
+}
+
 // Writes the fused mesh to path (UTF-8). The exporters consult the
 // entitlement gate first: no license -> CoreError::LicenseRequired (7).
 JNIEXPORT jint JNICALL
@@ -430,6 +618,12 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
     }
 
     camlidar::geometry::Mesh mesh = g_fusion->build_mesh();
+    // The export writes exactly what the viewer shows: the edit overlay
+    // (crop/recenter/scale) applies before every writer.
+    auto edited = camlidar::capture::MeshEdit::apply(g_mesh_edit, mesh);
+    if (!edited) {
+        return error_code(edited.error());
+    }
     camlidar::export_::ExportOptions options;
 
     camlidar::Error error{};

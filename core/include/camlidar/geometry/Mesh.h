@@ -32,7 +32,9 @@ public:
     [[nodiscard]] std::size_t triangle_count() const noexcept {
         return indices_.size() / 3;
     }
-    [[nodiscard]] bool has_uvs() const noexcept { return uvs_.size() == vertices_.size(); }
+    [[nodiscard]] bool has_uvs() const noexcept {
+        return !uvs_.empty() && uvs_.size() == vertices_.size() * 2;
+    }
 
     [[nodiscard]] const MeshVertex* vertices() const noexcept { return vertices_.data(); }
     [[nodiscard]] MeshVertex* vertices_mut() noexcept { return vertices_.data(); }

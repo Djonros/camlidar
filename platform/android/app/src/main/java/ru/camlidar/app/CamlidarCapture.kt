@@ -75,4 +75,34 @@ object CamlidarCapture {
      * next frame; reprocess replays stored frames with the new mode.
      */
     external fun scanSetTurntable(enabled: Boolean): Int
+
+    /**
+     * Configures the export-edit overlay the viewer shows and scanExport
+     * writes: crop the mesh with a sphere (cx, cy, cz, radius) when
+     * [cropEnabled], recenter to the bbox center when [recenterEnabled],
+     * scale by [scaleFactor] when [scaleEnabled]. Returns a CoreError code.
+     */
+    external fun scanSetMeshEdit(
+        cropEnabled: Boolean,
+        cx: Double,
+        cy: Double,
+        cz: Double,
+        radius: Double,
+        recenterEnabled: Boolean,
+        scaleEnabled: Boolean,
+        scaleFactor: Double,
+    ): Int
+
+    /**
+     * [editVersion, cropDroppedTris, recenteredVerts, scaledVerts,
+     * editedPoints, editedTriangles] after applying the overlay; null
+     * before scanStart.
+     */
+    external fun scanMeshEditInfo(): LongArray?
+
+    /** Packed float32 [x,y,z,nx,ny,nz] per point of the EDITED mesh. */
+    external fun scanMeshEditedVertices(): FloatArray?
+
+    /** Flat triangle vertex indices (3 per face) of the EDITED mesh. */
+    external fun scanMeshEditedIndices(): IntArray?
 }

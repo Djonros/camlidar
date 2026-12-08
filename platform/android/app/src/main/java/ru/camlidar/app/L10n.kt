@@ -114,6 +114,18 @@ object L10n {
         val viewerPoints: String,
         val viewerMesh: String,
         val viewerHint: String,
+        val viewerExportPly: String,
+        val viewerExportObj: String,
+        val viewerExportStl: String,
+        val editMode: String,
+        val editCrop: String,
+        val editCropHint: String,
+        val editCropArmed: String,
+        val editRadius: String,
+        val editRecenter: String,
+        val editScale: String,
+        val editReset: String,
+        val editInfo: String,
     )
 
     fun strings(lang: Lang): Strings = when (lang) {
@@ -196,6 +208,18 @@ object L10n {
             viewerPoints = "точки",
             viewerMesh = "меш",
             viewerHint = "палец — вращение, щипок — масштаб",
+            viewerExportPly = "PLY",
+            viewerExportObj = "OBJ",
+            viewerExportStl = "STL",
+            editMode = "Правка",
+            editCrop = "Вырезать сферой",
+            editCropHint = "нажмите на модель — центр сферы",
+            editCropArmed = "укажите центр сферы на модели",
+            editRadius = "радиус: %s м",
+            editRecenter = "Центрировать",
+            editScale = "масштаб: %s×",
+            editReset = "Сбросить правки",
+            editInfo = "вырезано: %s, точек: %s",
         )
         Lang.EN -> Strings(
             languageLabel = "Language",
@@ -276,6 +300,18 @@ object L10n {
             viewerPoints = "points",
             viewerMesh = "mesh",
             viewerHint = "drag to orbit, pinch to zoom",
+            viewerExportPly = "PLY",
+            viewerExportObj = "OBJ",
+            viewerExportStl = "STL",
+            editMode = "Edit",
+            editCrop = "Sphere crop",
+            editCropHint = "tap the model to place the sphere center",
+            editCropArmed = "tap the model to place the sphere center",
+            editRadius = "radius: %s m",
+            editRecenter = "Recenter",
+            editScale = "scale: %s×",
+            editReset = "Reset edits",
+            editInfo = "cropped: %s, points: %s",
         )
     }
 

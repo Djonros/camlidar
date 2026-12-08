@@ -17,6 +17,7 @@ add_library(camlidar_core STATIC
     src/DepthFilterStage.cpp
     src/TurntableStage.cpp
     src/MeshCleanup.cpp
+    src/MeshEdit.cpp
 )
 
 if(WIN32)

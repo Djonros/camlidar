@@ -8,6 +8,8 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,12 +20,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -31,16 +35,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.ShortBuffer
+import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Full-screen viewer over the fused cloud - the same native data the PLY/
- * OBJ/STL exporters write. Orbit with a drag, zoom with a pinch; the
+ * Full-screen viewer over the fused cloud with an edit overlay: sphere
+ * crop (tap the model to place the center), recenter and scale - the
+ * exact mesh scanExport writes. Orbit with a drag, zoom with a pinch; the
  * shaded-mesh draw switches to a point cloud when the vertex count exceeds
  * the GLES2 u16 index limit (same cap as the scan preview).
  */
@@ -53,13 +63,42 @@ fun MeshViewerScreen(
     val s = L10n.strings(lang)
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
+    var cropped by remember { mutableStateOf(0L) }
     var showPoints by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
+    var cropOn by remember { mutableStateOf(false) }
+    var cropArmed by remember { mutableStateOf(false) }
+    var cropCenter by remember { mutableStateOf(FloatArray(3)) }
+    var radius by remember { mutableStateOf(0.15f) }
+    var recenter by remember { mutableStateOf(false) }
+    var scale by remember { mutableStateOf(1.0f) }
+    var status by remember { mutableStateOf<String?>(null) }
+
+    fun pushEdit() {
+        CamlidarCapture.scanSetMeshEdit(
+            cropOn,
+            cropCenter[0].toDouble(),
+            cropCenter[1].toDouble(),
+            cropCenter[2].toDouble(),
+            radius.toDouble(),
+            recenter,
+            scale != 1.0f,
+            scale.toDouble(),
+        )
+    }
 
     val renderer = remember {
         MeshViewerRenderer(
-            onStats = { p, t ->
+            onStats = { p, t, c ->
                 points = p
                 triangles = t
+                cropped = c
+            },
+            onCropPicked = { hit ->
+                cropCenter = hit
+                cropOn = true
+                cropArmed = false
+                pushEdit()
             },
         )
     }
@@ -69,6 +108,52 @@ fun MeshViewerScreen(
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             renderer.attachGestures(this)
+        }
+    }
+
+    // Export flow mirrors ScanScreen: write to cache through the same JNI
+    // gate, then copy to the user-chosen SAF destination. Off the main
+    // thread: the mesh build serializes the whole cloud under the fusion
+    // mutex.
+    val scope = rememberCoroutineScope()
+    var exporting by remember { mutableStateOf(false) }
+    var pendingExportFile by remember { mutableStateOf<File?>(null) }
+    val saveLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val src = pendingExportFile
+            pendingExportFile = null
+            if (uri == null || src == null) {
+                return@rememberLauncherForActivityResult
+            }
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { it.copyTo(out) }
+                } != null
+            }.getOrDefault(false)
+            status = if (ok) s.scanExportSaved else s.scanExportCopyFailed
+            src.delete()
+        }
+
+    fun exportAsync(format: Int, fileName: String) {
+        if (exporting) {
+            return
+        }
+        exporting = true
+        status = s.scanExportPreparing
+        scope.launch(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, fileName)
+            val rc = CamlidarCapture.scanExport(tmp.absolutePath.toByteArray(Charsets.UTF_8), format)
+            withContext(Dispatchers.Main) {
+                exporting = false
+                when (rc) {
+                    CamlidarJni.ERR_OK -> {
+                        pendingExportFile = tmp
+                        saveLauncher.launch(fileName)
+                    }
+                    CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
+                    else -> status = s.scanExportFailed
+                }
+            }
         }
     }
 
@@ -119,16 +204,126 @@ fun MeshViewerScreen(
                     modifier = Modifier.fillMaxSize(),
                     factory = { glView },
                 )
+                if (cropArmed) {
+                    Text(
+                        text = s.editCropArmed,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier
+                            .align(androidx.compose.ui.Alignment.Center)
+                            .padding(8.dp),
+                    )
+                }
             }
             Text(
                 text = L10n.sub3(s.scanStatsLine, "$points", "$points", "$triangles"),
                 style = MaterialTheme.typography.bodySmall,
             )
-            Button(onClick = {
-                showPoints = !showPoints
-                renderer.setPointMode(showPoints)
-            }) {
-                Text(text = if (showPoints) s.viewerMesh else s.viewerPoints)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(onClick = {
+                    showPoints = !showPoints
+                    renderer.setPointMode(showPoints)
+                }) {
+                    Text(text = if (showPoints) s.viewerMesh else s.viewerPoints)
+                }
+                OutlinedButton(onClick = {
+                    editing = !editing
+                    if (!editing) {
+                        cropArmed = false
+                    }
+                    renderer.setCropArmed(editing && cropArmed)
+                }) {
+                    Text(text = s.editMode)
+                }
+            }
+            if (editing) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = {
+                        cropArmed = !cropArmed
+                        renderer.setCropArmed(cropArmed)
+                    }) {
+                        Text(
+                            text = if (cropOn || cropArmed) {
+                                L10n.sub(s.editRadius, String.format(Locale.US, "%.2f", radius))
+                            } else {
+                                s.editCrop
+                            },
+                        )
+                    }
+                    OutlinedButton(onClick = {
+                        recenter = !recenter
+                        pushEdit()
+                    }) {
+                        Text(
+                            text = if (recenter) "[x] ${s.editRecenter}" else s.editRecenter,
+                        )
+                    }
+                }
+                if (cropOn || cropArmed) {
+                    Text(
+                        text = s.editCropHint,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Slider(
+                        value = radius,
+                        onValueChange = { value ->
+                            radius = value
+                            pushEdit()
+                        },
+                        valueRange = 0.02f..1.0f,
+                    )
+                }
+                Text(
+                    text = L10n.sub(s.editScale, String.format(Locale.US, "%.1f", scale)),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = scale,
+                    onValueChange = { value ->
+                        scale = value
+                        pushEdit()
+                    },
+                    valueRange = 0.1f..5.0f,
+                )
+                OutlinedButton(onClick = {
+                    cropOn = false
+                    cropArmed = false
+                    recenter = false
+                    scale = 1.0f
+                    radius = 0.15f
+                    renderer.setCropArmed(false)
+                    pushEdit()
+                }) {
+                    Text(text = s.editReset)
+                }
+                if (cropped > 0L) {
+                    Text(
+                        text = L10n.sub2(s.editInfo, "$cropped", "$points"),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(onClick = { exportAsync(0, "camlidar-scan.ply") }) {
+                    Text(text = s.viewerExportPly)
+                }
+                OutlinedButton(onClick = { exportAsync(1, "camlidar-scan.obj") }) {
+                    Text(text = s.viewerExportObj)
+                }
+                OutlinedButton(onClick = { exportAsync(2, "camlidar-scan.stl") }) {
+                    Text(text = s.viewerExportStl)
+                }
+            }
+            if (status != null) {
+                Text(text = status!!, style = MaterialTheme.typography.bodySmall)
             }
             Text(text = s.viewerHint, style = MaterialTheme.typography.bodySmall)
         }
@@ -137,11 +332,13 @@ fun MeshViewerScreen(
 
 /**
  * GLES2 renderer for the viewer: shaded triangles (or points) around an
- * orbit camera. Data refresh follows the fusion frame counter, so the draw
- * cost stays flat while the cloud grows.
+ * orbit camera over the EDITED mesh. Data refresh follows the fusion frame
+ * counter plus the edit version, so the draw cost stays flat while nothing
+ * changes.
  */
 private class MeshViewerRenderer(
-    private val onStats: (points: Long, triangles: Long) -> Unit,
+    private val onStats: (points: Long, triangles: Long, cropped: Long) -> Unit,
+    private val onCropPicked: (center: FloatArray) -> Unit,
 ) : GLSurfaceView.Renderer {
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -152,8 +349,9 @@ private class MeshViewerRenderer(
     private var elevationDeg = 25f
     private var distFactor = 1f
     @Volatile private var pointMode = false
+    @Volatile private var cropArmed = false
 
-    private var lastFrames: Long = -1
+    private var lastKey: Long = -1
     private var vertexBuffer: FloatBuffer? = null
     private var indexBuffer: ShortBuffer? = null
     private var indexCount = 0
@@ -163,12 +361,17 @@ private class MeshViewerRenderer(
     private var normalHandle = 0
     private var mvpHandle = 0
     private val mvpMatrix = FloatArray(16)
+    private val invMvp = FloatArray(16)
+    private val eye = FloatArray(3)
+    private var pickRadius = 0.5f
     private var viewportW = 1
     private var viewportH = 1
 
     // UI-thread gesture accumulators (single writer; renderer drains them).
     private val pendingDrag = FloatArray(2)
     private var pendingScale = 1f
+    private val pendingTap = FloatArray(2)
+    @Volatile private var hasPendingTap = false
 
     @SuppressLint("ClickableViewAccessibility")
     fun attachGestures(view: GLSurfaceView) {
@@ -196,6 +399,17 @@ private class MeshViewerRenderer(
                     view.requestRender()
                     return true
                 }
+
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (cropArmed) {
+                        pendingTap[0] = e.x
+                        pendingTap[1] = e.y
+                        hasPendingTap = true
+                        view.requestRender()
+                        return true
+                    }
+                    return false
+                }
             },
         )
         view.setOnTouchListener { _, event ->
@@ -209,33 +423,47 @@ private class MeshViewerRenderer(
         pointMode = enabled
     }
 
+    fun setCropArmed(enabled: Boolean) {
+        cropArmed = enabled
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1f)
         program = buildProgram()
         positionHandle = GLES20.glGetAttribLocation(program, "a_position")
         normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
         mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
-        lastFrames = -1
+        lastKey = -1
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES20.glViewport(0, 0, width, height)
         viewportW = width.coerceAtLeast(1)
         viewportH = height.coerceAtLeast(1)
-        lastFrames = -1
+        lastKey = -1
     }
 
     override fun onDrawFrame(gl: GL10?) {
         drainGestures()
+        if (hasPendingTap) {
+            hasPendingTap = false
+            val hit = pickCropCenter(pendingTap[0], pendingTap[1])
+            if (hit != null) {
+                cropArmed = false
+                mainHandler.post { onCropPicked(hit) }
+            }
+        }
         val stats = CamlidarCapture.scanStats()
-        if (stats == null) {
-            mainHandler.post { onStats(0, 0) }
+        val editInfo = CamlidarCapture.scanMeshEditInfo()
+        if (stats == null || editInfo == null) {
+            mainHandler.post { onStats(0, 0, 0) }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             return
         }
-        mainHandler.post { onStats(stats[1], stats[2]) }
-        if (stats[0] != lastFrames) {
-            lastFrames = stats[0]
+        mainHandler.post { onStats(editInfo[4], editInfo[5], editInfo[1]) }
+        val key = stats[0] * 1000003L + editInfo[0]
+        if (key != lastKey) {
+            lastKey = key
             loadData()
         }
         computeMvp()
@@ -272,7 +500,7 @@ private class MeshViewerRenderer(
     }
 
     private fun loadData() {
-        val verts = CamlidarCapture.scanMeshVertices() ?: return
+        val verts = CamlidarCapture.scanMeshEditedVertices() ?: return
         if (verts.isEmpty()) {
             vertexBuffer = null
             indexBuffer = null
@@ -290,7 +518,7 @@ private class MeshViewerRenderer(
 
         // GLES2 glDrawElements takes u16 indices; beyond the cap the viewer
         // falls back to the point cloud (the exported mesh keeps everything).
-        val indices = CamlidarCapture.scanMeshIndices()
+        val indices = CamlidarCapture.scanMeshEditedIndices()
         val n = indices?.size ?: 0
         if (!pointMode && verts.size / 6 <= 65535 && indices != null && n > 0) {
             val ib = indexBuffer
@@ -337,15 +565,16 @@ private class MeshViewerRenderer(
         val cz = (minZ + maxZ) / 2f
         val radius = maxOf(maxX - minX, maxY - minY, maxZ - minZ) / 2f
         val safeRadius = if (radius > 0.01f) radius else 0.5f
+        pickRadius = safeRadius
         val dist = safeRadius * 2.5f * distFactor
         val azimRad = Math.toRadians(azimuthDeg.toDouble())
         val elevRad = Math.toRadians(elevationDeg.toDouble())
-        val ex = cx + dist * Math.cos(elevRad).toFloat() * Math.sin(azimRad).toFloat()
-        val ey = cy + dist * Math.sin(elevRad).toFloat()
-        val ez = cz + dist * Math.cos(elevRad).toFloat() * Math.cos(azimRad).toFloat()
+        eye[0] = cx + dist * Math.cos(elevRad).toFloat() * Math.sin(azimRad).toFloat()
+        eye[1] = cy + dist * Math.sin(elevRad).toFloat()
+        eye[2] = cz + dist * Math.cos(elevRad).toFloat() * Math.cos(azimRad).toFloat()
 
         val view = FloatArray(16)
-        android.opengl.Matrix.setLookAtM(view, 0, ex, ey, ez, cx, cy, cz, 0f, 1f, 0f)
+        android.opengl.Matrix.setLookAtM(view, 0, eye[0], eye[1], eye[2], cx, cy, cz, 0f, 1f, 0f)
         val aspect = viewportW.toFloat() / viewportH.toFloat()
         val proj = FloatArray(16)
         android.opengl.Matrix.perspectiveM(
@@ -356,6 +585,64 @@ private class MeshViewerRenderer(
         val mvp = FloatArray(16)
         android.opengl.Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
         System.arraycopy(mvp, 0, mvpMatrix, 0, 16)
+        android.opengl.Matrix.invertM(invMvp, 0, mvp, 0)
+    }
+
+    // Screen-point to world ray through the current camera; returns the
+    // vertex closest to the ray within 15% of the model radius, or null.
+    private fun pickCropCenter(px: Float, py: Float): FloatArray? {
+        val vb = vertexBuffer ?: return null
+        val count = vb.remaining() / 6
+        if (count <= 0) {
+            return null
+        }
+        val nx = 2f * px / viewportW - 1f
+        val ny = 1f - 2f * py / viewportH
+        val near = unprojectNdc(nx, ny, 0.1f) ?: return null
+        val far = unprojectNdc(nx, ny, 0.9f) ?: return null
+        var dx = far[0] - near[0]
+        var dy = far[1] - near[1]
+        var dz = far[2] - near[2]
+        val len = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (len <= 1e-9f) {
+            return null
+        }
+        dx /= len; dy /= len; dz /= len
+
+        var bestIndex = -1
+        var bestDist = Float.MAX_VALUE
+        var bestX = 0f; var bestY = 0f; var bestZ = 0f
+        for (i in 0 until count) {
+            val x = vb.get(i * 6 + 0)
+            val y = vb.get(i * 6 + 1)
+            val z = vb.get(i * 6 + 2)
+            val wx = x - near[0]
+            val wy = y - near[1]
+            val wz = z - near[2]
+            // Perpendicular distance from the vertex to the ray.
+            val cx = wy * dz - wz * dy
+            val cy = wz * dx - wx * dz
+            val cz = wx * dy - wy * dx
+            val dist = kotlin.math.sqrt(cx * cx + cy * cy + cz * cz)
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIndex = i
+                bestX = x; bestY = y; bestZ = z
+            }
+        }
+        if (bestIndex < 0 || bestDist > pickRadius * 0.15f) {
+            return null
+        }
+        return floatArrayOf(bestX, bestY, bestZ)
+    }
+
+    private fun unprojectNdc(nx: Float, ny: Float, nz: Float): FloatArray? {
+        val vec = floatArrayOf(nx, ny, nz, 1f)
+        android.opengl.Matrix.multiplyMV(vec, 0, invMvp, 0, vec, 0)
+        if (kotlin.math.abs(vec[3]) <= 1e-9f) {
+            return null
+        }
+        return floatArrayOf(vec[0] / vec[3], vec[1] / vec[3], vec[2] / vec[3])
     }
 
     private fun buildProgram(): Int {
