@@ -292,7 +292,7 @@ private class MeshViewerRenderer(
         // falls back to the point cloud (the exported mesh keeps everything).
         val indices = CamlidarCapture.scanMeshIndices()
         val n = indices?.size ?: 0
-        if (!pointMode && verts.size / 6 <= 65535 && n > 0) {
+        if (!pointMode && verts.size / 6 <= 65535 && indices != null && n > 0) {
             val ib = indexBuffer
             if (ib == null || ib.capacity() < n) {
                 indexBuffer = ByteBuffer.allocateDirect(n * 2)
