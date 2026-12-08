@@ -63,6 +63,10 @@ class MainActivity : ComponentActivity() {
                 lang = lang,
                 onBack = { screen = "status" },
             )
+            "viewer" -> MeshViewerScreen(
+                lang = lang,
+                onBack = { screen = "status" },
+            )
             else -> CoreStatusScreen(
                 coreVersion = coreVersion,
                 backendName = backendName,
@@ -71,6 +75,7 @@ class MainActivity : ComponentActivity() {
                 lang = lang,
                 onLangChange = { lang = it },
                 onOpenScan = { screen = "scan" },
+                onOpenViewer = { screen = "viewer" },
             )
         }
     }

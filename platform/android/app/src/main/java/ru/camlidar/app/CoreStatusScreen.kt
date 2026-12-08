@@ -58,6 +58,7 @@ fun CoreStatusScreen(
     lang: L10n.Lang,
     onLangChange: (L10n.Lang) -> Unit,
     onOpenScan: () -> Unit,
+    onOpenViewer: () -> Unit,
 ) {
     val context = LocalContext.current
     // App-wide language choice (RU/EN), persisted in app-private prefs;
@@ -103,6 +104,10 @@ fun CoreStatusScreen(
 
         Button(onClick = onOpenScan) {
             Text(text = s.scanTitle)
+        }
+
+        OutlinedButton(onClick = onOpenViewer) {
+            Text(text = s.viewerTitle)
         }
 
         Text(text = sub(s.coreLabel, coreVersion), style = MaterialTheme.typography.bodyMedium)

@@ -92,6 +92,7 @@ object L10n {
         val scanReset: String,
         val scanExportPly: String,
         val scanExportObj: String,
+        val scanExportStl: String,
         val scanExportNeedsLicense: String,
         val scanExportFailed: String,
         val scanExportPreparing: String,
@@ -108,6 +109,11 @@ object L10n {
         val scanReprocessPartial: String,
         val scanTurntable: String,
         val scanTurntableHint: String,
+        val viewerTitle: String,
+        val viewerEmpty: String,
+        val viewerPoints: String,
+        val viewerMesh: String,
+        val viewerHint: String,
     )
 
     fun strings(lang: Lang): Strings = when (lang) {
@@ -168,6 +174,7 @@ object L10n {
             scanReset = "Сбросить скан",
             scanExportPly = "Экспорт PLY (по лицензии)",
             scanExportObj = "Экспорт OBJ (по лицензии)",
+            scanExportStl = "Экспорт STL (по лицензии)",
             scanExportNeedsLicense = "экспорт закрыт — нужна лицензия",
             scanExportFailed = "экспорт не удался",
             scanExportPreparing = "готовим файл экспорта…",
@@ -184,6 +191,11 @@ object L10n {
             scanReprocessPartial = "пересчёт недоступен — кадры не поместились в память",
             scanTurntable = "Карусель",
             scanTurntableHint = "карусель: телефон неподвижен, вращайте объект",
+            viewerTitle = "Просмотр",
+            viewerEmpty = "нечего показывать — сделайте скан",
+            viewerPoints = "точки",
+            viewerMesh = "меш",
+            viewerHint = "палец — вращение, щипок — масштаб",
         )
         Lang.EN -> Strings(
             languageLabel = "Language",
@@ -242,6 +254,7 @@ object L10n {
             scanReset = "Reset scan",
             scanExportPly = "Export PLY (license required)",
             scanExportObj = "Export OBJ (license required)",
+            scanExportStl = "Export STL (license required)",
             scanExportNeedsLicense = "export locked - a license is required",
             scanExportFailed = "export failed",
             scanExportPreparing = "preparing the export file…",
@@ -258,6 +271,11 @@ object L10n {
             scanReprocessPartial = "reprocess unavailable — frames did not fit in memory",
             scanTurntable = "Turntable",
             scanTurntableHint = "turntable: phone fixed, rotate the object instead",
+            viewerTitle = "Viewer",
+            viewerEmpty = "nothing to show - make a scan first",
+            viewerPoints = "points",
+            viewerMesh = "mesh",
+            viewerHint = "drag to orbit, pinch to zoom",
         )
     }
 

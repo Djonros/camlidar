@@ -13,6 +13,7 @@
 #include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
+#include "camlidar/export/StlWriter.h"
 #include "camlidar/license/Entitlement.h"
 #include "camlidar/log/Logger.h"
 #include "camlidar/memory/MemoryBudget.h"
@@ -440,6 +441,12 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
         }
     } else if (format == 1) {
         camlidar::export_::ObjWriter writer;
+        auto result = writer.write(mesh, path.data(), options);
+        if (!result) {
+            error = result.error();
+        }
+    } else if (format == 2) {
+        camlidar::export_::StlWriter writer(camlidar::export_::StlFormat::Binary);
         auto result = writer.write(mesh, path.data(), options);
         if (!result) {
             error = result.error();

@@ -116,5 +116,9 @@ class L10nTest {
         assertTrue(ru.scanTurntable.contains("Карусель"))
         assertTrue(en.scanTurntableHint.contains("turntable"))
         assertTrue(ru.scanTurntableHint.contains("карусель"))
+        assertTrue(en.viewerTitle.contains("Viewer"))
+        assertTrue(ru.viewerTitle.contains("Просмотр"))
+        assertTrue(en.viewerHint.contains("orbit"))
+        assertTrue(ru.viewerHint.contains("вращение"))
     }
 }

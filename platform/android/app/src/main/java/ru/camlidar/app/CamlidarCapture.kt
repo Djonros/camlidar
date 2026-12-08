@@ -41,8 +41,9 @@ object CamlidarCapture {
     external fun scanMeshIndices(): IntArray?
 
     /**
-     * Writes the fused mesh: format 0 = PLY, 1 = OBJ. Exporters consult the
-     * entitlement gate, so ERR_LICENSE_REQUIRED means "export locked".
+     * Writes the fused mesh: format 0 = PLY, 1 = OBJ, 2 = STL (binary).
+     * Exporters consult the entitlement gate, so ERR_LICENSE_REQUIRED means
+     * "export locked".
      */
     external fun scanExport(pathBytes: ByteArray, format: Int): Int
 

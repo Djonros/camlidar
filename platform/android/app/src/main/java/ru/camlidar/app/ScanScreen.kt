@@ -392,6 +392,12 @@ fun ScanScreen(
         ) {
             Text(text = s.scanExportObj)
         }
+        OutlinedButton(
+            onClick = { exportAsync(format = 2, fileName = "camlidar-scan.stl") },
+            enabled = !exporting,
+        ) {
+            Text(text = s.scanExportStl)
+        }
         OutlinedButton(onClick = onBack) {
             Text(text = s.scanBack)
         }
