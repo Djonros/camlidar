@@ -347,12 +347,12 @@ void FusionStage::refresh_extraction_locked() noexcept {
     normals_.reserve(extracted_mesh_.vertex_count() * 3);
     for (std::size_t i = 0; i < extracted_mesh_.vertex_count(); ++i) {
         const auto& v = extracted_mesh_.vertices()[i];
-        points_.push_back(v.position.x());
-        points_.push_back(v.position.y());
-        points_.push_back(v.position.z());
-        normals_.push_back(v.normal.x());
-        normals_.push_back(v.normal.y());
-        normals_.push_back(v.normal.z());
+        points_.push_back(static_cast<double>(v.position.x()));
+        points_.push_back(static_cast<double>(v.position.y()));
+        points_.push_back(static_cast<double>(v.position.z()));
+        normals_.push_back(static_cast<double>(v.normal.x()));
+        normals_.push_back(static_cast<double>(v.normal.y()));
+        normals_.push_back(static_cast<double>(v.normal.z()));
     }
     triangles_.clear();
     const std::size_t index_count = extracted_mesh_.triangle_count() * 3;
