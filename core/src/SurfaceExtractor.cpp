@@ -206,7 +206,13 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                     const std::int32_t gz = oz + static_cast<std::int32_t>(lz);
 
                     // Gather the 8 cube corners; any unobserved corner
-                    // (unallocated block or weight 0) skips the cell.
+                    // (unallocated block, weight 0, or weight below the
+                    // periphery gate) skips the cell. Weak voxels sit at
+                    // the truncation-band edge, where a single noisy
+                    // integration lands - keeping them laces the surface
+                    // with thin holes ("camouflage net"). 25/255 = a voxel
+                    // within ~90% of the band saw at least one
+                    // near-surface observation.
                     double cv[8];
                     bool observed = true;
                     for (std::int32_t corner = 0; corner < 8; ++corner) {
@@ -221,7 +227,7 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                             (static_cast<std::size_t>(cz & 15) << 8) |
                             (static_cast<std::size_t>(cy & 15) << 4) |
                             static_cast<std::size_t>(cx & 15);
-                        if (reader.weight[idx] == 0) {
+                        if (reader.weight[idx] < 25) {
                             observed = false;
                             break;
                         }

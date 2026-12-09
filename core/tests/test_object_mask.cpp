@@ -89,6 +89,7 @@ TEST_CASE("object mask: smooth slope joins, sharp step stops") {
         depth[x] = 1.5f;
     }
     ObjectMaskConfig config;
+    config.slope_tolerance = 0.04f;  // slope = 32 mm > the 20 mm steps
     config.range_tolerance = 0.5f;
     config.min_pixels = 4;
     auto mask = ObjectMaskBuilder::build(depth.data(), depth.size(), w, h,
@@ -108,15 +109,16 @@ TEST_CASE("object mask: range tolerance stops the slow-leak ramp") {
         depth[x] = 0.5f + 0.02f * static_cast<float>(x);
     }
     ObjectMaskConfig config;
+    config.slope_tolerance = 0.05f;  // slope = 25 mm > the 20 mm steps
     config.min_pixels = 4;
     auto mask = ObjectMaskBuilder::build(depth.data(), depth.size(), w, h,
                                          seed_xy(0, 0), config);
     REQUIRE(mask.is_ok());
-    // |d - 0.5| <= 0.10 in float arithmetic stops at x=4 (d=0.58);
-    // d(5)=0.60 exceeds 0.10 by float rounding.
-    CHECK(mask.value().active_count == 5);
-    CHECK(mask.value().pixels[4] == 1);
-    CHECK(mask.value().pixels[5] == 0);
+    // |d - 0.5| <= 0.10 + slope*d (0.125): float arithmetic stops at
+    // x=6 (d=0.62); d(7)=0.64 exceeds the range by float rounding.
+    CHECK(mask.value().active_count == 7);
+    CHECK(mask.value().pixels[6] == 1);
+    CHECK(mask.value().pixels[7] == 0);
 }
 
 TEST_CASE("object mask: min_pixels guard rejects a noise tap") {
@@ -146,10 +148,15 @@ TEST_CASE("object mask: same input yields a bit-identical mask") {
                                          : 1.4f;
         }
     }
+    // Determinism: run twice, compare the pixel arrays byte for byte. The
+    // blob steps reach 28 mm/px near its edge, so the config loosens the
+    // slope tolerance (seed 0.6 m -> 36 mm) to keep the blob connected.
+    auto cfg = ObjectMaskConfig{};
+    cfg.slope_tolerance = 0.06f;
     auto a = ObjectMaskBuilder::build(depth.data(), depth.size(), w, h,
-                                      seed_xy(12, 8), ObjectMaskConfig{});
+                                      seed_xy(12, 8), cfg);
     auto b = ObjectMaskBuilder::build(depth.data(), depth.size(), w, h,
-                                      seed_xy(12, 8), ObjectMaskConfig{});
+                                      seed_xy(12, 8), cfg);
     REQUIRE(a.is_ok());
     REQUIRE(b.is_ok());
     REQUIRE(a.value().pixels.size() == b.value().pixels.size());

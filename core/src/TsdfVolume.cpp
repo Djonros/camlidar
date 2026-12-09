@@ -163,6 +163,61 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
         return make_unexpected(Error{CoreError::InvalidArgument, 2});
     }
 
+    // Sensor hole filling (one neighbor ring): a hole pixel (non-finite or
+    // zero) inherits the mean depth of its valid 8-neighbors. This heals the
+    // small dropouts ARCore raw depth leaves mid-surface - without it the
+    // mask flood fragments around every hole and the volume grows a
+    // lattice of holes ("camouflage net" meshes). Holes on a depth step get
+    // a blend of both surfaces; those voxels then fall outside the
+    // truncation band and skip, so the step edge stays clean.
+    bool has_holes = false;
+    for (std::size_t i = 0; i < size_pixels; ++i) {
+        const float d = depth_meters[i];
+        if (!std::isfinite(d) || d <= 0.0f) {
+            has_holes = true;
+            break;
+        }
+    }
+    std::vector<float> filled;
+    const float* d_src = depth_meters;
+    if (has_holes) {
+        filled.assign(depth_meters, depth_meters + size_pixels);
+        const std::uint32_t w = header.width;
+        for (std::uint32_t y = 0; y < header.height; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                const float d = depth_meters[i];
+                if (std::isfinite(d) && d > 0.0f) {
+                    continue;
+                }
+                double sum = 0.0;
+                std::uint32_t count = 0;
+                for (std::int32_t oy = -1; oy <= 1; ++oy) {
+                    const std::int64_t ny = static_cast<std::int64_t>(y) + oy;
+                    if (ny < 0 || ny >= static_cast<std::int64_t>(header.height)) {
+                        continue;
+                    }
+                    for (std::int32_t ox = -1; ox <= 1; ++ox) {
+                        const std::int64_t nx = static_cast<std::int64_t>(x) + ox;
+                        if (nx < 0 || nx >= static_cast<std::int64_t>(w)) {
+                            continue;
+                        }
+                        const float dn = depth_meters[static_cast<std::size_t>(ny) * w +
+                                                       static_cast<std::size_t>(nx)];
+                        if (std::isfinite(dn) && dn > 0.0f) {
+                            sum += static_cast<double>(dn);
+                            ++count;
+                        }
+                    }
+                }
+                if (count != 0) {
+                    filled[i] = static_cast<float>(sum / static_cast<double>(count));
+                }
+            }
+        }
+        d_src = filled.data();
+    }
+
     const double voxel = voxel_size_;
     const double mu = truncation_;
     const Eigen::Matrix4d world_from_camera = header.camera_pose.matrix();
@@ -180,7 +235,7 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
     Eigen::Vector3d box_max(-box_min.x(), -box_min.y(), -box_min.z());
     bool any_valid = false;
     for (std::size_t i = 0; i < expected; ++i) {
-        const float d = depth_meters[i];
+        const float d = d_src[i];
         if (!std::isfinite(d)) {
             continue;
         }
@@ -278,9 +333,9 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                                 static_cast<std::size_t>(px)] == 0) {
                     continue;
                 }
-                const float d = depth_meters[static_cast<std::size_t>(py) *
-                                                  header.width +
-                                              static_cast<std::size_t>(px)];
+                const float d = d_src[static_cast<std::size_t>(py) *
+                                         header.width +
+                                     static_cast<std::size_t>(px)];
                 if (!std::isfinite(d) || d <= 0.0f) {
                     continue;
                 }

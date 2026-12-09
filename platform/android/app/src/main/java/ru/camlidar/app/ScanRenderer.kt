@@ -832,10 +832,15 @@ class ScanRenderer(
         if (objectMode) {
             // Object scan mode: the same hit point plants the object seed;
             // the core rebuilds the depth-continuity mask from it per frame.
+            // The clip sphere no longer bounds the scan (the mask does), so
+            // a tap near the sphere edge does not slice the object.
             val rc = CamlidarCapture.scanSetObjectSeed(hit[0], hit[1], hit[2])
             if (rc != CamlidarJni.ERR_OK) {
                 postErrorOnce("scan_set_object_seed_failed:$rc")
                 return
+            }
+            if (volume.enabled) {
+                applyVolume(volume.copy(enabled = false))
             }
             objectSeeded = true
             mainHandler.post { onObjectSeed(true) }

@@ -41,8 +41,15 @@ Result<ObjectMask, Error> ObjectMaskBuilder::build(
     queue.push_back(static_cast<std::uint32_t>(seed_idx));
     mask.pixels[seed_idx] = 1;
     std::size_t head = 0;
-    const double slope = static_cast<double>(config.slope_tolerance);
-    const double range = static_cast<double>(config.range_tolerance);
+    // Slope tolerance scales with the seed depth: at 2 m the same physical
+    // edge covers twice the millimeters of one pixel vs 1 m, and a fixed
+    // threshold fragments the mask on steep-but-continuous surfaces. The
+    // configured value anchors the 1 m reference distance.
+    const double slope = static_cast<double>(config.slope_tolerance) *
+                         static_cast<double>(seed_depth);
+    const double range = static_cast<double>(config.range_tolerance) +
+                         static_cast<double>(config.slope_tolerance) *
+                             static_cast<double>(seed_depth);
     const double seed_d = static_cast<double>(seed_depth);
 
     while (head < queue.size()) {
