@@ -225,7 +225,7 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                             observed = false;
                             break;
                         }
-                        cv[corner] = reader.sdf[idx];
+                        cv[corner] = static_cast<double>(reader.sdf[idx]);
                     }
                     if (!observed) {
                         continue;
@@ -280,9 +280,15 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                             const auto& va = mesh.vertices()[v0].position;
                             const auto& vb = mesh.vertices()[v1].position;
                             const auto& vc = mesh.vertices()[v2].position;
-                            const Eigen::Vector3d a(va.x(), va.y(), va.z());
-                            const Eigen::Vector3d b(vb.x(), vb.y(), vb.z());
-                            const Eigen::Vector3d c(vc.x(), vc.y(), vc.z());
+                            const Eigen::Vector3d a(static_cast<double>(va.x()),
+                                                    static_cast<double>(va.y()),
+                                                    static_cast<double>(va.z()));
+                            const Eigen::Vector3d b(static_cast<double>(vb.x()),
+                                                    static_cast<double>(vb.y()),
+                                                    static_cast<double>(vb.z()));
+                            const Eigen::Vector3d c(static_cast<double>(vc.x()),
+                                                    static_cast<double>(vc.y()),
+                                                    static_cast<double>(vc.z()));
                             Eigen::Vector3d n = (b - a).cross(c - a);
                             const double fx =
                                 static_cast<double>(gx + kCornerOffset[free_corner][0]) *
