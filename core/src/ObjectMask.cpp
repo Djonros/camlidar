@@ -41,8 +41,8 @@ Result<ObjectMask, Error> ObjectMaskBuilder::build(
     queue.push_back(static_cast<std::uint32_t>(seed_idx));
     mask.pixels[seed_idx] = 1;
     std::size_t head = 0;
-    const double slope = config.slope_tolerance;
-    const double range = config.range_tolerance;
+    const double slope = static_cast<double>(config.slope_tolerance);
+    const double range = static_cast<double>(config.range_tolerance);
     const double seed_d = static_cast<double>(seed_depth);
 
     while (head < queue.size()) {
