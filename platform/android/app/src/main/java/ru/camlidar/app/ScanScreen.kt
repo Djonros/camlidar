@@ -63,6 +63,7 @@ fun ScanScreen(
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
     var tracking by remember { mutableStateOf(false) }
+    var rawDepthMode by remember { mutableStateOf(false) }
     var captureState by remember { mutableStateOf(CaptureState.IDLE) }
     var storedFrames by remember { mutableStateOf(0L) }
     var volumeEnabled by remember { mutableStateOf(false) }
@@ -137,11 +138,12 @@ fun ScanScreen(
     val renderer = remember {
         ScanRenderer(
             context = context,
-            onStats = { f, p, t, tr, _ ->
+            onStats = { f, p, t, tr, _, rawDepth ->
                 frames = f
                 points = p
                 triangles = t
                 tracking = tr
+                rawDepthMode = rawDepth
                 storedFrames = CamlidarCapture.scanFramesStored()
             },
             onCaptureState = { state ->
@@ -179,7 +181,7 @@ fun ScanScreen(
     // paused ARCore session (and the camera stays open in background).
     val glView = remember {
         GLSurfaceView(context).apply {
-            setEGLContextClientVersion(2)
+            setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             renderer.attachGestures(this)
@@ -259,7 +261,10 @@ fun ScanScreen(
                 )
             }
             Text(
-                text = L10n.sub3(s.scanStatsLine, "$frames", "$points", "$triangles"),
+                text = L10n.sub4(
+                    s.scanStatsLine, "$frames", "$points", "$triangles",
+                    if (rawDepthMode) s.scanDepthRaw else s.scanDepthAuto,
+                ),
                 style = MaterialTheme.typography.bodySmall,
             )
             if (captureState != CaptureState.IDLE) {

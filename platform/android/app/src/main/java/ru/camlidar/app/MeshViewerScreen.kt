@@ -2,6 +2,7 @@ package ru.camlidar.app
 
 import android.annotation.SuppressLint
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.view.GestureDetector
@@ -39,7 +40,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.nio.ShortBuffer
+import java.nio.IntBuffer
 import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -51,8 +52,8 @@ import kotlinx.coroutines.withContext
  * Full-screen viewer over the fused cloud with an edit overlay: sphere
  * crop (tap the model to place the center), recenter and scale - the
  * exact mesh scanExport writes. Orbit with a drag, zoom with a pinch; the
- * shaded-mesh draw switches to a point cloud when the vertex count exceeds
- * the GLES2 u16 index limit (same cap as the scan preview).
+ * shaded-mesh draw switches to a point cloud when the mesh genuinely has
+ * no triangles or the user picks the points toggle.
  */
 @Composable
 fun MeshViewerScreen(
@@ -112,7 +113,7 @@ fun MeshViewerScreen(
     }
     val glView = remember {
         GLSurfaceView(context).apply {
-            setEGLContextClientVersion(2)
+            setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             renderer.attachGestures(this)
@@ -230,7 +231,7 @@ fun MeshViewerScreen(
         }
         if (rawPoints > 0L) {
             Text(
-                text = L10n.sub3(s.scanStatsLine, "$points", "$points", "$triangles"),
+                text = L10n.sub2(s.viewerStatsLine, "$points", "$triangles"),
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(
@@ -346,7 +347,7 @@ fun MeshViewerScreen(
 }
 
 /**
- * GLES2 renderer for the viewer: shaded triangles (or points) around an
+ * GLES3 renderer for the viewer: shaded triangles (or points) around an
  * orbit camera over the EDITED mesh. Data refresh follows the fusion frame
  * counter plus the edit version, so the draw cost stays flat while nothing
  * changes.
@@ -368,8 +369,12 @@ private class MeshViewerRenderer(
 
     private var lastKey: Long = -1
     private var vertexBuffer: FloatBuffer? = null
-    private var indexBuffer: ShortBuffer? = null
+    private var indexBuffer: IntBuffer? = null
     private var indexCount = 0
+    // Vertex count actually held by the buffers: the points fallback draws
+    // exactly this many vertices, not the whole buffer capacity (a reused
+    // larger buffer would paint a garbage zero-vertex tail at the origin).
+    private var vertCount = 0
 
     private var program = 0
     private var positionHandle = 0
@@ -497,9 +502,9 @@ private class MeshViewerRenderer(
 
         val ib = indexBuffer
         if (ib != null && indexCount > 0 && !pointMode) {
-            GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, ib)
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, ib)
         } else {
-            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vb.remaining() / 6)
+            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vertCount)
         }
         GLES20.glDisableVertexAttribArray(normalHandle)
         GLES20.glDisableVertexAttribArray(positionHandle)
@@ -520,6 +525,7 @@ private class MeshViewerRenderer(
             vertexBuffer = null
             indexBuffer = null
             indexCount = 0
+            vertCount = 0
             return
         }
         val vb = vertexBuffer
@@ -530,20 +536,21 @@ private class MeshViewerRenderer(
         vertexBuffer!!.clear()
         vertexBuffer!!.put(verts)
         vertexBuffer!!.position(0)
+        vertCount = verts.size / 6
 
-        // GLES2 glDrawElements takes u16 indices; beyond the cap the viewer
-        // falls back to the point cloud (the exported mesh keeps everything).
+        // GLES30 glDrawElements takes u32 indices: no vertex-count cap -
+        // the viewer draws the full mesh even past 65k vertices.
         val indices = CamlidarCapture.scanMeshEditedIndices()
         val n = indices?.size ?: 0
-        if (!pointMode && verts.size / 6 <= 65535 && indices != null && n > 0) {
+        if (!pointMode && n > 0 && indices != null) {
             val ib = indexBuffer
             if (ib == null || ib.capacity() < n) {
-                indexBuffer = ByteBuffer.allocateDirect(n * 2)
-                    .order(ByteOrder.nativeOrder()).asShortBuffer()
+                indexBuffer = ByteBuffer.allocateDirect(n * 4)
+                    .order(ByteOrder.nativeOrder()).asIntBuffer()
             }
             indexBuffer!!.clear()
             for (v in indices) {
-                indexBuffer!!.put(v.toShort())
+                indexBuffer!!.put(v)
             }
             indexBuffer!!.position(0)
             indexCount = n
@@ -559,7 +566,7 @@ private class MeshViewerRenderer(
         var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
         var i = 0
-        val count = vb.remaining() / 6
+        val count = vertCount
         while (i < count) {
             val x = vb.get(i * 6 + 0)
             val y = vb.get(i * 6 + 1)
@@ -607,7 +614,7 @@ private class MeshViewerRenderer(
     // vertex closest to the ray within 15% of the model radius, or null.
     private fun pickCropCenter(px: Float, py: Float): FloatArray? {
         val vb = vertexBuffer ?: return null
-        val count = vb.remaining() / 6
+        val count = vertCount
         if (count <= 0) {
             return null
         }

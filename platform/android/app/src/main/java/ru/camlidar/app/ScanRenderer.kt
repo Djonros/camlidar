@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.Image
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
@@ -60,6 +61,7 @@ class ScanRenderer(
         triangles: Long,
         tracking: Boolean,
         capturing: Boolean,
+        rawDepth: Boolean,
     ) -> Unit,
     private val onCaptureState: (state: CaptureState) -> Unit,
     private val onError: (message: String) -> Unit,
@@ -181,6 +183,11 @@ class ScanRenderer(
     private var vertexBuffer: FloatBuffer? = null
     private var indexBuffer: ByteBuffer? = null
     private var indexCount: Int = 0
+    // Vertex count actually held by the preview buffers: the points
+    // fallback draws exactly this many vertices instead of the whole
+    // buffer capacity (a reused larger buffer would otherwise paint a
+    // garbage zero-vertex tail at the origin).
+    private var previewVertCount: Int = 0
     @Volatile private var lastFrames: Long = -1
 
     // Shaders/program handles.
@@ -313,6 +320,7 @@ class ScanRenderer(
         vertexBuffer = null
         indexBuffer = null
         indexCount = 0
+        previewVertCount = 0
         lastFrames = -1
         // The rebuilt session's pose has no continuity with the discarded
         // one: force the next Start to fuse immediately.
@@ -526,6 +534,7 @@ class ScanRenderer(
         vertexBuffer = null
         indexBuffer = null
         indexCount = 0
+        previewVertCount = 0
         lastFrames = -1
         lastFusedPose = DoubleArray(0)
         framesSinceFused = 0
@@ -987,6 +996,7 @@ class ScanRenderer(
             vertexBuffer = null
             indexBuffer = null
             indexCount = 0
+            previewVertCount = 0
             return
         }
         val vb = vertexBuffer
@@ -1001,33 +1011,35 @@ class ScanRenderer(
 
         val indices = CamlidarCapture.scanMeshIndices()
         val n = indices?.size ?: 0
-        // GLES20 glDrawElements uses GL_UNSIGNED_SHORT: vertex indices must
-        // fit in u16, otherwise the draw corrupts memory on some drivers.
-        // Cap the drawn mesh; the exported mesh keeps everything.
-        val maxIndices = if (verts.size / 6 <= 65535) n else 0
-        if (maxIndices > 0 && indices != null) {
+        // GLES30 glDrawElements supports GL_UNSIGNED_INT: no vertex-count
+        // cap anymore - the preview draws the full mesh and the points
+        // fallback below only fires when the mesh genuinely has no
+        // triangles (e.g. a single-frame scan before extraction ran).
+        previewVertCount = verts.size / 6
+        if (n > 0 && indices != null) {
             val ib = indexBuffer
-            if (ib == null || ib.capacity() < n * 2) {
+            if (ib == null || ib.capacity() < n * 4) {
                 indexBuffer =
-                    ByteBuffer.allocateDirect(n * 2).order(ByteOrder.nativeOrder())
+                    ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
             }
             indexBuffer!!.clear()
             for (v in indices) {
-                indexBuffer!!.putShort(v.toShort())
+                indexBuffer!!.putInt(v)
             }
             indexBuffer!!.position(0)
+            indexCount = n
         } else {
             indexBuffer = null
+            indexCount = 0
         }
-        indexCount = maxIndices
     }
 
     private fun publishStats(tracking: Boolean, capturing: Boolean) {
         val stats = CamlidarCapture.scanStats()
         if (stats != null) {
-            postStats(stats[0], stats[1], stats[2], tracking, capturing)
+            postStats(stats[0], stats[1], stats[2], tracking, capturing, rawDepthMode)
         } else {
-            postStats(0, 0, 0, tracking, capturing)
+            postStats(0, 0, 0, tracking, capturing, rawDepthMode)
         }
     }
 
@@ -1038,8 +1050,9 @@ class ScanRenderer(
         triangles: Long,
         tracking: Boolean,
         capturing: Boolean,
+        rawDepth: Boolean,
     ) {
-        mainHandler.post { onStats(frames, points, triangles, tracking, capturing) }
+        mainHandler.post { onStats(frames, points, triangles, tracking, capturing, rawDepth) }
     }
 
     private fun postCaptureState() {
@@ -1072,9 +1085,9 @@ class ScanRenderer(
         GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
         val ib = indexBuffer
         if (ib != null && indexCount > 0) {
-            GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, ib)
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, ib)
         } else {
-            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vb.remaining() / 6)
+            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, previewVertCount)
         }
         GLES20.glDisableVertexAttribArray(normalHandle)
         GLES20.glDisableVertexAttribArray(positionHandle)
@@ -1175,7 +1188,7 @@ class ScanRenderer(
         var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
         var i = 0
-        val n = vb.remaining() / 6
+        val n = previewVertCount
         while (i < n) {
             val x = vb.get(i * 6 + 0)
             val y = vb.get(i * 6 + 1)

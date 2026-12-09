@@ -54,17 +54,25 @@ class L10nTest {
         assertTrue(ru.scanTitle.isNotBlank())
         assertTrue(en.scanStatsLine.isNotBlank())
         assertTrue(ru.scanStatsLine.isNotBlank())
-        assertEquals(3, en.scanStatsLine.split("%s").size - 1)
-        assertEquals(3, ru.scanStatsLine.split("%s").size - 1)
+        assertEquals(4, en.scanStatsLine.split("%s").size - 1)
+        assertEquals(4, ru.scanStatsLine.split("%s").size - 1)
         assertTrue(en.scanExportNeedsLicense.contains("license"))
         assertTrue(ru.scanExportNeedsLicense.contains("лиценз"))
         assertEquals(
-            "frames: 12, points: 3456, triangles: 789",
-            L10n.sub3(en.scanStatsLine, "12", "3456", "789"),
+            "frames: 12, points: 3456, triangles: 789, depth: raw",
+            L10n.sub4(en.scanStatsLine, "12", "3456", "789", "raw"),
         )
         assertEquals(
-            "кадров: 12, точек: 3456, треугольников: 789",
-            L10n.sub3(ru.scanStatsLine, "12", "3456", "789"),
+            "кадров: 12, точек: 3456, треугольников: 789, глубина: raw",
+            L10n.sub4(ru.scanStatsLine, "12", "3456", "789", "raw"),
+        )
+        assertEquals(
+            "points: 3456, triangles: 789",
+            L10n.sub2(en.viewerStatsLine, "3456", "789"),
+        )
+        assertEquals(
+            "точек: 3456, треугольников: 789",
+            L10n.sub2(ru.viewerStatsLine, "3456", "789"),
         )
     }
 

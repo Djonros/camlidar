@@ -89,6 +89,8 @@ object L10n {
         val scanTrackingOk: String,
         val scanTrackingLost: String,
         val scanStatsLine: String,
+        val scanDepthRaw: String,
+        val scanDepthAuto: String,
         val scanReset: String,
         val scanExportPly: String,
         val scanExportObj: String,
@@ -113,6 +115,7 @@ object L10n {
         val scanObjectModeHint: String,
         val scanObjectSeeded: String,
         val viewerTitle: String,
+        val viewerStatsLine: String,
         val viewerEmpty: String,
         val viewerPoints: String,
         val viewerMesh: String,
@@ -185,7 +188,9 @@ object L10n {
             scanCancel = "Отмена",
             scanTrackingOk = "трекинг: активен — медленно обходите объект",
             scanTrackingLost = "трекинг потерян — двигайте телефон плавно",
-            scanStatsLine = "кадров: %s, точек: %s, треугольников: %s",
+            scanStatsLine = "кадров: %s, точек: %s, треугольников: %s, глубина: %s",
+            scanDepthRaw = "raw",
+            scanDepthAuto = "auto",
             scanReset = "Сбросить скан",
             scanExportPly = "Экспорт PLY (по лицензии)",
             scanExportObj = "Экспорт OBJ (по лицензии)",
@@ -210,6 +215,7 @@ object L10n {
             scanObjectModeHint = "объект: коснитесь объекта на экране — отсканируется только он",
             scanObjectSeeded = "объект выбран — переместите камеру вокруг него",
             viewerTitle = "Просмотр",
+            viewerStatsLine = "точек: %s, треугольников: %s",
             viewerEmpty = "нечего показывать — сделайте скан",
             viewerPoints = "точки",
             viewerMesh = "меш",
@@ -280,7 +286,9 @@ object L10n {
             scanCancel = "Cancel",
             scanTrackingOk = "tracking: active - move slowly around the object",
             scanTrackingLost = "tracking lost - move the phone smoothly",
-            scanStatsLine = "frames: %s, points: %s, triangles: %s",
+            scanStatsLine = "frames: %s, points: %s, triangles: %s, depth: %s",
+            scanDepthRaw = "raw",
+            scanDepthAuto = "auto",
             scanReset = "Reset scan",
             scanExportPly = "Export PLY (license required)",
             scanExportObj = "Export OBJ (license required)",
@@ -305,6 +313,7 @@ object L10n {
             scanObjectModeHint = "object: tap the object on screen — only it gets scanned",
             scanObjectSeeded = "object selected — move the camera around it",
             viewerTitle = "Viewer",
+            viewerStatsLine = "points: %s, triangles: %s",
             viewerEmpty = "nothing to show - make a scan first",
             viewerPoints = "points",
             viewerMesh = "mesh",
@@ -336,4 +345,11 @@ object L10n {
         template.replaceFirst("%s", arg1)
             .replaceFirst("%s", arg2)
             .replaceFirst("%s", arg3)
+
+    /** Four sequential "%s" substitutions, left-to-right. */
+    fun sub4(template: String, arg1: String, arg2: String, arg3: String, arg4: String): String =
+        template.replaceFirst("%s", arg1)
+            .replaceFirst("%s", arg2)
+            .replaceFirst("%s", arg3)
+            .replaceFirst("%s", arg4)
 }
