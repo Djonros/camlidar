@@ -61,6 +61,10 @@ fun MeshViewerScreen(
 ) {
     val context = LocalContext.current
     val s = L10n.strings(lang)
+    // Raw cloud counts (what scanStats reports) gate the whole viewer body:
+    // the edited counts can legitimately hit zero when a crop removes
+    // everything, and the edit panel with "Reset edits" must stay reachable.
+    var rawPoints by remember { mutableStateOf(0L) }
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
     var cropped by remember { mutableStateOf(0L) }
@@ -89,7 +93,8 @@ fun MeshViewerScreen(
 
     val renderer = remember {
         MeshViewerRenderer(
-            onStats = { p, t, c ->
+            onStats = { raw, p, t, c ->
+                rawPoints = raw
                 points = p
                 triangles = t
                 cropped = c
@@ -192,7 +197,7 @@ fun MeshViewerScreen(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
-        if (points <= 0L) {
+        if (rawPoints <= 0L) {
             Text(text = s.viewerEmpty, style = MaterialTheme.typography.bodyMedium)
         } else {
             Box(
@@ -337,7 +342,7 @@ fun MeshViewerScreen(
  * changes.
  */
 private class MeshViewerRenderer(
-    private val onStats: (points: Long, triangles: Long, cropped: Long) -> Unit,
+    private val onStats: (rawPoints: Long, points: Long, triangles: Long, cropped: Long) -> Unit,
     private val onCropPicked: (center: FloatArray) -> Unit,
 ) : GLSurfaceView.Renderer {
 
@@ -456,11 +461,11 @@ private class MeshViewerRenderer(
         val stats = CamlidarCapture.scanStats()
         val editInfo = CamlidarCapture.scanMeshEditInfo()
         if (stats == null || editInfo == null) {
-            mainHandler.post { onStats(0, 0, 0) }
+            mainHandler.post { onStats(0, 0, 0, 0) }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             return
         }
-        mainHandler.post { onStats(editInfo[4], editInfo[5], editInfo[1]) }
+        mainHandler.post { onStats(stats[1], editInfo[4], editInfo[5], editInfo[1]) }
         val key = stats[0] * 1000003L + editInfo[0]
         if (key != lastKey) {
             lastKey = key
