@@ -127,6 +127,17 @@ class ScanRenderer(
     // skipped as exact duplicates. Surfaced in the stats line so a "no
     // points grow" report can be triaged without adb.
     @Volatile private var rawDepthDupSkips = 0L
+    // Stale-reprojection skips (depth timestamp differs from the camera
+    // frame's): ARCore re-renders the last depth image under a new pose -
+    // fusing that data smears the shape. Counted for the stats triage.
+    @Volatile private var rawDepthReprojSkips = 0L
+    // Consecutive depth-vs-frame timestamp mismatches (GL thread): 5 in a
+    // row flips rawDepthNeverMatchesFrameTs on.
+    private var rawDepthMismatchStreak = 0
+    // Devices where image.timestamp NEVER equals frame.timestamp (separate
+    // depth sensor clock): detected after the first N frames; those fall
+    // back to accept-new-ts (the v0.1.11 recipe).
+    @Volatile private var rawDepthNeverMatchesFrameTs = false
     private var lastDepthW = 0
     private var lastDepthH = 0
     private var lastIntrinsics = DoubleArray(4)
@@ -249,6 +260,9 @@ class ScanRenderer(
         // so the reprojection guard does not eat the first frames.
         lastRawDepthTimestamp = Long.MIN_VALUE
         rawDepthDupSkips = 0L
+        rawDepthReprojSkips = 0L
+        rawDepthMismatchStreak = 0
+        rawDepthNeverMatchesFrameTs = false
         synchronized(sessionLock) {
             session = s
             attachCameraTextureLocked()
@@ -639,6 +653,29 @@ class ScanRenderer(
                     return
                 }
                 lastRawDepthTimestamp = ts
+                // Reprojection guard, Google-recipe variant (raw-depth
+                // codelab DepthData.create): ARCore re-renders the LAST
+                // depth image with the CURRENT pose when the sensor has no
+                // new data ("the depth image is a reprojection of previous
+                // depth data"). That stale geometry fused under a new pose
+                // smears the shape - the classic double-wall artifact. A
+                // frame is NEW only when its own timestamp matches the
+                // camera frame's timestamp; on devices where the two never
+                // match (the v0.1.11 fallback) we keep the old
+                // accept-new-ts behavior so such devices still scan.
+                if (frame.timestamp != ts && !rawDepthNeverMatchesFrameTs) {
+                    rawDepthReprojSkips++
+                    rawDepthMismatchStreak++
+                    // 5 consecutive mismatches = a separate depth sensor
+                    // clock (image.ts never matches frame.ts); from then on
+                    // accept by new-ts only. A single mismatch in a healthy
+                    // stream stays skipped (true reprojection).
+                    if (rawDepthMismatchStreak >= 5) {
+                        rawDepthNeverMatchesFrameTs = true
+                    }
+                    return
+                }
+                rawDepthMismatchStreak = 0
             }
             val width = image.width
             val height = image.height
@@ -648,6 +685,14 @@ class ScanRenderer(
             // row (not width*height blindly) keeps skewed strides honest.
             val rowStridePixels = plane.rowStride / 2
 
+            // ARCore raw/full depth images use the SAME camera intrinsics
+            // as the color image texture (official raw-depth codelab: "The
+            // depth and confidence images use the same camera intrinsics as
+            // the color image"; DepthData.create there scales
+            // getTextureIntrinsics() by depthWidth/intrinsicsDimensions).
+            // getImageIntrinsics() describes the CPU camera image in its own
+            // pixel grid - a different FOV - and using it tilts and skews
+            // every surface (the "wrong shape" report).
             val intrinsics = frame.camera.textureIntrinsics
             val texDims = intrinsics.imageDimensions
             val k = ArCoreMath.depthIntrinsics(
