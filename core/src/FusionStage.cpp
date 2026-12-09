@@ -54,6 +54,21 @@ Result<void, Error> FusionStage::set_volume_clip(VolumeClip clip) noexcept {
     return {};
 }
 
+Result<void, Error> FusionStage::set_object_mask(ObjectMask mask) noexcept {
+    if (mask.width == 0 || mask.height == 0 ||
+        mask.pixels.size() !=
+            static_cast<std::size_t>(mask.width) * mask.height ||
+        (mask.active_count != 0 && mask.active_count > mask.pixels.size())) {
+        return make_unexpected(Error{CoreError::InvalidArgument, 6});
+    }
+    object_mask_ = std::make_unique<ObjectMask>(std::move(mask));
+    return {};
+}
+
+void FusionStage::clear_object_mask() noexcept {
+    object_mask_.reset();
+}
+
 Result<pipeline::StageStatus, Error> FusionStage::process_chunk(pipeline::ChunkView chunk) {
     auto consumed = consume_bytes(chunk.data, chunk.size_bytes);
     if (!consumed) {
@@ -143,8 +158,19 @@ Result<void, Error> FusionStage::integrate_frame() {
         depth[i] = d;
     }
 
+    // Apply the stored mask only when its grid matches this frame's; the
+    // platform pushes current-size masks, so a mismatch means the session
+    // resolution changed mid-scan (integrate unmasked, do not stall).
+    const std::uint8_t* mask_ptr = nullptr;
+    if (object_mask_ != nullptr &&
+        object_mask_->width == header.value().width &&
+        object_mask_->height == header.value().height &&
+        object_mask_->pixels.size() == pixels) {
+        mask_ptr = object_mask_->pixels.data();
+    }
+
     auto integrated = volume_.integrate(depth.data(), pixels, header.value(),
-                                        options_.volume_clip);
+                                        options_.volume_clip, mask_ptr);
     if (!integrated) {
         return make_unexpected(integrated.error());
     }

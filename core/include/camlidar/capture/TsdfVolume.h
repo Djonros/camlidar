@@ -74,10 +74,16 @@ public:
     // weight. Produces a solid band along the whole observed surface
     // regardless of pixel spacing. InvalidArgument on a malformed
     // intrinsics header.
+    //
+    // object_mask (optional): per-pixel 0/1 flags in the same depth grid
+    // (ObjectMaskBuilder output). Voxels projecting into a cleared pixel
+    // (0) are skipped - only the masked object integrates. nullptr = no
+    // masking.
     [[nodiscard]] Result<void, Error> integrate(
         const float* depth_meters, std::size_t size_pixels,
         const geometry::DepthFrameHeader& header,
-        const VolumeClip& clip) noexcept;
+        const VolumeClip& clip,
+        const std::uint8_t* object_mask = nullptr) noexcept;
 
     [[nodiscard]] std::size_t block_count() const noexcept { return blocks_.size(); }
 

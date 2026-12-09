@@ -12,6 +12,7 @@ add_library(camlidar_core STATIC
     src/Entitlement.cpp
     src/SyntheticFrameSource.cpp
     src/DepthUnprojector.cpp
+    src/ObjectMask.cpp
     src/ScreenSpaceMesher.cpp
     src/TsdfVolume.cpp
     src/SurfaceExtractor.cpp

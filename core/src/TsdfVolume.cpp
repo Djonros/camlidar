@@ -151,7 +151,8 @@ Result<void, Error> TsdfVolume::set_voxel_serialized(std::uint64_t key,
 Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                                           std::size_t size_pixels,
                                           const geometry::DepthFrameHeader& header,
-                                          const VolumeClip& clip) noexcept {
+                                          const VolumeClip& clip,
+                                          const std::uint8_t* object_mask) noexcept {
     const std::size_t expected =
         static_cast<std::size_t>(header.width) * header.height;
     if (depth_meters == nullptr || size_pixels != expected ||
@@ -269,9 +270,17 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                     py >= static_cast<std::int64_t>(header.height)) {
                     continue;
                 }
+                // Object mask gate (per-pixel, same depth grid): voxels
+                // projecting into a cleared pixel do not integrate, so the
+                // volume grows only around the masked object.
+                if (object_mask != nullptr &&
+                    object_mask[static_cast<std::size_t>(py) * header.width +
+                                static_cast<std::size_t>(px)] == 0) {
+                    continue;
+                }
                 const float d = depth_meters[static_cast<std::size_t>(py) *
-                                                 header.width +
-                                             static_cast<std::size_t>(px)];
+                                                  header.width +
+                                              static_cast<std::size_t>(px)];
                 if (!std::isfinite(d) || d <= 0.0f) {
                     continue;
                 }

@@ -28,6 +28,7 @@ add_library(camlidar_jni SHARED
     ${CAMLIDAR_CORE_DIR}/src/Logger.cpp
     # Capture increment: unproject + mesh + fusion feed the scan session.
     ${CAMLIDAR_CORE_DIR}/src/DepthUnprojector.cpp
+    ${CAMLIDAR_CORE_DIR}/src/ObjectMask.cpp
     ${CAMLIDAR_CORE_DIR}/src/ScreenSpaceMesher.cpp
     ${CAMLIDAR_CORE_DIR}/src/TsdfVolume.cpp
     ${CAMLIDAR_CORE_DIR}/src/SurfaceExtractor.cpp

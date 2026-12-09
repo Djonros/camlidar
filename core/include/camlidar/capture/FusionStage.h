@@ -24,6 +24,7 @@
 // every platform.
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <Eigen/Core>
@@ -31,6 +32,7 @@
 #include "camlidar/Error.h"
 #include "camlidar/Result.h"
 #include "camlidar/capture/MeshCleanup.h"
+#include "camlidar/capture/ObjectMask.h"
 #include "camlidar/capture/SurfaceExtractor.h"
 #include "camlidar/capture/TsdfVolume.h"
 #include "camlidar/capture/VolumeClip.h"
@@ -101,6 +103,18 @@ public:
         return volume_.block_count();
     }
 
+    // ---- Object mask (v0.1.19) ----
+    // Sets the per-frame object mask: subsequent frames integrate only the
+    // masked pixels. The mask lives in the depth grid; the platform
+    // recomputes it per keyframe (ObjectMaskBuilder from the tap seed) and
+    // pushes it here via the JNI layer. The stored mask is applied until
+    // clear_object_mask() or a replaced mask of a different frame size; a
+    // frame whose grid does not match the stored mask integrates unmasked
+    // (the platform always pushes current-size masks).
+    [[nodiscard]] Result<void, Error> set_object_mask(ObjectMask mask) noexcept;
+    void clear_object_mask() noexcept;
+    [[nodiscard]] bool has_object_mask() const noexcept { return object_mask_ != nullptr; }
+
     // Builds the fused Mesh (fresh allocation on every call): extracts the
     // isosurface from the TSDF volume and applies the F2.9 cleanup steps.
     // All-cleanup-off keeps extraction output byte-identical.
@@ -130,6 +144,9 @@ private:
 
     FusionOptions options_;
     TsdfVolume volume_;
+
+    // Object mask storage (v0.1.19): null = no masking.
+    std::unique_ptr<ObjectMask> object_mask_;
 
     // Frame splitter state.
     std::vector<std::uint8_t> pending_;  // partial frame bytes across chunks

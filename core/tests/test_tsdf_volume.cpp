@@ -232,6 +232,40 @@ TEST_CASE("tsdf: malformed inputs are rejected") {
     CHECK(r3.error().code == camlidar::CoreError::InvalidArgument);
 }
 
+TEST_CASE("tsdf: object mask gates integration to masked pixels") {
+    // 16x16 depth grid, plane at 1.0 m. Mask covers only the left half:
+    // voxels projecting into the right half must stay unobserved.
+    const std::uint32_t w = 16, h = 16;
+    std::vector<float> depth(static_cast<std::size_t>(w) * h, 1.0f);
+    auto header = plane_header(w, h);
+    header.width = w;
+    header.height = h;
+
+    std::vector<std::uint8_t> mask(static_cast<std::size_t>(w) * h, 0);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w / 2; ++x) {
+            mask[y * w + x] = 1;
+        }
+    }
+
+    TsdfVolume masked(TsdfConfig{});
+    REQUIRE(masked.integrate(depth.data(), depth.size(), header, VolumeClip{}, mask.data())
+                .is_ok());
+    REQUIRE(masked.block_count() > 0);
+    // No observed voxel may project into the cleared half: check via a
+    // reference unmasked run - the masked volume must be strictly smaller.
+    TsdfVolume full(TsdfConfig{});
+    REQUIRE(full.integrate(depth.data(), depth.size(), header, VolumeClip{}).is_ok());
+    CHECK(masked.observed_voxels() < full.observed_voxels());
+    CHECK(masked.observed_voxels() > 0);
+
+    // nullptr mask = full integration (same as the reference run).
+    TsdfVolume same(TsdfConfig{});
+    REQUIRE(same.integrate(depth.data(), depth.size(), header, VolumeClip{}, nullptr)
+                .is_ok());
+    CHECK(same.observed_voxels() == full.observed_voxels());
+}
+
 TEST_CASE("surface: plane extracts a connected watertight sheet") {
     TsdfVolume volume(TsdfConfig{});
     const std::uint32_t w = 64, h = 48;
