@@ -70,6 +70,8 @@ fun ScanScreen(
     var volumeDist by remember { mutableStateOf(0.0) }
     var reprocessing by remember { mutableStateOf(false) }
     var turntable by remember { mutableStateOf(false) }
+    var objectMode by remember { mutableStateOf(false) }
+    var objectSeeded by remember { mutableStateOf(false) }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -152,6 +154,7 @@ fun ScanScreen(
                 volumeRadius = radius
                 volumeDist = distM
             },
+            onObjectSeed = { seeded -> objectSeeded = seeded },
         )
     }
 
@@ -300,6 +303,27 @@ fun ScanScreen(
                         Text(text = s.scanTurntable, style = MaterialTheme.typography.bodyMedium)
                         Text(
                             text = s.scanTurntableHint,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    androidx.compose.material3.Switch(
+                        checked = objectMode,
+                        onCheckedChange = { checked ->
+                            objectMode = checked
+                            renderer.setObjectMode(checked)
+                        },
+                    )
+                    Column {
+                        Text(text = s.scanObjectMode, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (objectMode && objectSeeded) s.scanObjectSeeded
+                            else s.scanObjectModeHint,
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }

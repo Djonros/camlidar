@@ -11,7 +11,6 @@
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
 #include "camlidar/capture/MeshEdit.h"
-#include "camlidar/capture/ObjectMask.h"
 #include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
@@ -708,43 +707,27 @@ Java_ru_camlidar_app_CamlidarCapture_scanFramesStored(JNIEnv* /*env*/, jobject /
 }
 
 JNIEXPORT jint JNICALL
-Java_ru_camlidar_app_CamlidarCapture_scanSetObjectMask(JNIEnv* env, jobject /*thiz*/,
-                                                       jint width, jint height,
-                                                       jbyteArray mask) {
-    if (width <= 0 || height <= 0 || mask == nullptr) {
+Java_ru_camlidar_app_CamlidarCapture_scanSetObjectSeed(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                       jdouble sx, jdouble sy,
+                                                       jdouble sz) {
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) {
         return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 7});
     }
-    const jsize len = env->GetArrayLength(mask);
-    const std::size_t expected = static_cast<std::size_t>(width) * height;
-    if (static_cast<std::size_t>(len) != expected) {
-        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 8});
-    }
-    camlidar::capture::ObjectMask object_mask;
-    object_mask.width = static_cast<std::uint32_t>(width);
-    object_mask.height = static_cast<std::uint32_t>(height);
-    object_mask.pixels.assign(expected, 0);
-    // Java byte -> C++ uint8: keep the raw bits; the platform sends 0/1.
-    env->GetByteArrayRegion(mask, 0, len,
-                            reinterpret_cast<jbyte*>(object_mask.pixels.data()));
-
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 5});
     }
-    auto set = g_fusion->set_object_mask(std::move(object_mask));
-    if (!set) {
-        return error_code(set.error());
-    }
+    g_fusion->set_object_seed(Eigen::Vector3d(sx, sy, sz));
     return ok();
 }
 
 JNIEXPORT jint JNICALL
-Java_ru_camlidar_app_CamlidarCapture_scanClearObjectMask(JNIEnv* /*env*/, jobject /*thiz*/) {
+Java_ru_camlidar_app_CamlidarCapture_scanClearObjectSeed(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 6});
     }
-    g_fusion->clear_object_mask();
+    g_fusion->clear_object_seed();
     return ok();
 }
 

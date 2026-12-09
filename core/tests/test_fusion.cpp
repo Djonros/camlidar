@@ -5,6 +5,7 @@
 #include "doctest.h"
 
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -379,6 +380,74 @@ TEST_CASE("build_mesh yields triangles for a synthetic plane") {
     // Shared-vertex extraction: triangles reference only existing vertices.
     for (std::size_t t = 0; t < mesh.triangle_count() * 3; ++t) {
         CHECK(mesh.indices()[t] < mesh.vertex_count());
+    }
+}
+
+TEST_CASE("object seed integrates only the tapped object region") {
+    // Two depth-separated planes: background at 1.0 m (top half), object at
+    // 0.6 m (bottom half). Tap seed = the object's world center; only the
+    // object's voxels may integrate.
+    const std::uint32_t w = 24, h = 24;
+    std::vector<float> depth(static_cast<std::size_t>(w) * h);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const float d = y < 12 ? 1.0f : 0.6f;
+        for (std::uint32_t x = 0; x < w; ++x) {
+            depth[y * w + x] = d;
+        }
+    }
+    camlidar::capture::DepthFrame frame;
+    frame.header.width = w;
+    frame.header.height = h;
+    frame.header.depth_scale = 1.0f;
+    frame.header.timestamp_ns = 1;
+    frame.header.source = DepthSource::LidarSceneDepth;
+    // fx = w: pixel (x, y) unprojects to ((x+0.5-cx)*d/fx, ..., d) with
+    // cx = cy = 12.
+    frame.header.intrinsics = Intrinsics{static_cast<double>(w), static_cast<double>(w),
+                                         static_cast<double>(w) * 0.5,
+                                         static_cast<double>(h) * 0.5, w, h};
+    frame.header.camera_pose = Pose{};
+    frame.depth_meters = depth.data();
+    frame.size_pixels = depth.size();
+    auto bytes = camlidar::capture::encode_frame_bytes(frame);
+    REQUIRE(bytes.is_ok());
+
+    // Object pixel (12, 18) -> cam ((12.5-12)*0.6/24, (18.5-12)*0.6/24, 0.6)
+    // = (0.0125, 0.1625, 0.6); identity pose keeps it world-space.
+    FusionOptions options;
+    options.max_depth_step = 10.0f;
+    FusionStage stage(options);
+    REQUIRE(stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    const auto full = stage.build_mesh();
+    REQUIRE(full.is_ok());
+    CHECK(full.value().vertex_count() > 0);
+    const std::size_t full_verts = full.value().vertex_count();
+
+    // Fresh stage with the seed set BEFORE its first frame: the volume must
+    // hold only the object's voxels. (set_seed applies from the next frame;
+    // a stage that fused once unmasked keeps those voxels.)
+    FusionStage masked_stage(options);
+    masked_stage.set_object_seed(Eigen::Vector3d(0.0125, 0.1625, 0.6));
+    CHECK(masked_stage.has_object_seed());
+    REQUIRE(masked_stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    const auto masked = masked_stage.build_mesh();
+    REQUIRE(masked.is_ok());
+    CHECK(masked.value().vertex_count() > 0);
+    CHECK(masked.value().vertex_count() < full_verts);
+
+    // Every masked vertex is near the object plane (z ~ 0.6), none near the
+    // background plane (z ~ 1.0).
+    for (std::size_t i = 0; i < masked.value().vertex_count(); ++i) {
+        const double z = masked.value().vertices()[i].position.z();
+        CHECK(z < 0.75);
     }
 }
 

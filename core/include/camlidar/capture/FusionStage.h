@@ -24,7 +24,7 @@
 // every platform.
 
 #include <cstdint>
-#include <memory>
+#include <optional>
 #include <vector>
 
 #include <Eigen/Core>
@@ -104,16 +104,21 @@ public:
     }
 
     // ---- Object mask (v0.1.19) ----
-    // Sets the per-frame object mask: subsequent frames integrate only the
-    // masked pixels. The mask lives in the depth grid; the platform
-    // recomputes it per keyframe (ObjectMaskBuilder from the tap seed) and
-    // pushes it here via the JNI layer. The stored mask is applied until
-    // clear_object_mask() or a replaced mask of a different frame size; a
-    // frame whose grid does not match the stored mask integrates unmasked
-    // (the platform always pushes current-size masks).
-    [[nodiscard]] Result<void, Error> set_object_mask(ObjectMask mask) noexcept;
-    void clear_object_mask() noexcept;
-    [[nodiscard]] bool has_object_mask() const noexcept { return object_mask_ != nullptr; }
+    // Sets a 3D object seed (world-space tap hit): every subsequent frame
+    // integrates ONLY the depth-continuity region around the point where
+    // the seed reprojects in that frame's depth grid (ObjectMaskBuilder,
+    // depth grid = the frame's own grid, no resampling). The mask follows
+    // the object as the camera moves; the seed survives until
+    // clear_object_seed() or scanReset. InvalidArgument when the seed is
+    // non-finite. Returns the seed's pixel validity lazily: a frame whose
+    // seed reprojects onto an invalid depth pixel (hole / behind camera)
+    // integrates unmasked rather than stalling the scan.
+    void set_object_seed(const Eigen::Vector3d& seed) noexcept;
+    void clear_object_seed() noexcept;
+    [[nodiscard]] bool has_object_seed() const noexcept { return object_seed_.has_value(); }
+    [[nodiscard]] const std::optional<Eigen::Vector3d>& object_seed() const noexcept {
+        return object_seed_;
+    }
 
     // Builds the fused Mesh (fresh allocation on every call): extracts the
     // isosurface from the TSDF volume and applies the F2.9 cleanup steps.
@@ -145,8 +150,10 @@ private:
     FusionOptions options_;
     TsdfVolume volume_;
 
-    // Object mask storage (v0.1.19): null = no masking.
-    std::unique_ptr<ObjectMask> object_mask_;
+    // Object seed storage (v0.1.19): nullopt = no masking.
+    std::optional<Eigen::Vector3d> object_seed_;
+    // Cached config for the per-frame rebuild.
+    ObjectMaskConfig object_mask_config_{};
 
     // Frame splitter state.
     std::vector<std::uint8_t> pending_;  // partial frame bytes across chunks

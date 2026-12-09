@@ -59,6 +59,17 @@ object CamlidarCapture {
         radius: Double,
     ): Int
 
+    /**
+     * Object tap seed (world-space 3D point): every subsequent frame
+     * integrates only the depth-continuity region around the point where
+     * the seed reprojects in that frame's depth grid. The mask follows the
+     * object as the camera moves. Returns a CoreError code.
+     */
+    external fun scanSetObjectSeed(sx: Double, sy: Double, sz: Double): Int
+
+    /** Removes the object tap seed; the next frame integrates unmasked. */
+    external fun scanClearObjectSeed(): Int
+
     /** Number of in-memory frames kept for reprocess (may be < frames fused). */
     external fun scanFramesStored(): Long
 

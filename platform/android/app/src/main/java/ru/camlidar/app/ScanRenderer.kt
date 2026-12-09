@@ -64,6 +64,7 @@ class ScanRenderer(
     private val onCaptureState: (state: CaptureState) -> Unit,
     private val onError: (message: String) -> Unit,
     private val onVolumeInfo: (enabled: Boolean, radius: Double, distM: Double) -> Unit,
+    private val onObjectSeed: (seeded: Boolean) -> Unit = {},
 ) : GLSurfaceView.Renderer {
 
     // ARCore Session is not thread-safe: lifecycle callbacks run on the
@@ -136,6 +137,13 @@ class ScanRenderer(
     @Volatile private var volume = VolumeState()
     @Volatile private var pendingAutoCenter = false
     @Volatile private var pendingTap: Pair<Float, Float>? = null
+
+    // Object scan mode (v0.1.19): taps place a 3D object seed instead of
+    // moving the volume clip sphere; the core integrates only the
+    // depth-continuity region around the seed. Written from the UI thread,
+    // read on the GL thread.
+    @Volatile private var objectMode = false
+    @Volatile private var objectSeeded = false
 
     // Turntable mode: the phone stays put, the object rotates (v0.1.13).
     // The core turntable stage rewrites frame poses into an orbiting
@@ -422,6 +430,25 @@ class ScanRenderer(
         applyVolume(volume.copy(radius = next))
     }
 
+    /**
+     * Switches object scan mode (v0.1.19): in this mode a tap plants a 3D
+     * object seed (the core integrates only the tapped object's
+     * depth-continuity region) instead of re-centering the volume clip
+     * sphere. Turning the mode off clears the seed; the volume clip keeps
+     * its previous center either way.
+     */
+    fun setObjectMode(enabled: Boolean) {
+        objectMode = enabled
+        if (!enabled && objectSeeded) {
+            objectSeeded = false
+            val rc = CamlidarCapture.scanClearObjectSeed()
+            if (rc != CamlidarJni.ERR_OK) {
+                postErrorOnce("scan_clear_object_seed_failed:$rc")
+            }
+            mainHandler.post { onObjectSeed(false) }
+        }
+    }
+
     fun invalidatePreview() {
         lastFrames = -1
     }
@@ -488,6 +515,10 @@ class ScanRenderer(
         lastFrames = -1
         lastFusedPose = DoubleArray(0)
         framesSinceFused = 0
+        // The fresh native session has no seed; sync the Kotlin flag so the
+        // next tap in object mode plants a new one.
+        objectSeeded = false
+        mainHandler.post { onObjectSeed(false) }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -798,6 +829,18 @@ class ScanRenderer(
         val camX = (bestX + 0.5 - cx) * depthM / fx
         val camY = (bestY + 0.5 - cy) * depthM / fy
         val hit = ArCoreMath.worldFromCameraPoint(lastCorePose, camX, camY, depthM)
+        if (objectMode) {
+            // Object scan mode: the same hit point plants the object seed;
+            // the core rebuilds the depth-continuity mask from it per frame.
+            val rc = CamlidarCapture.scanSetObjectSeed(hit[0], hit[1], hit[2])
+            if (rc != CamlidarJni.ERR_OK) {
+                postErrorOnce("scan_set_object_seed_failed:$rc")
+                return
+            }
+            objectSeeded = true
+            mainHandler.post { onObjectSeed(true) }
+            return
+        }
         applyVolume(
             VolumeState(
                 enabled = true,
