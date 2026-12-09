@@ -337,10 +337,13 @@ TEST_CASE("composes with FusionStage: virtual poses fuse a static object") {
         REQUIRE(fused.is_ok());
     }
     CHECK(fusion.frames_fused() == kSteps);
-    // Every pixel of every frame maps onto the same base plane, so the
-    // per-frame clouds land on top of each other (all pixels are valid).
-    CHECK(fusion.point_count() ==
-          static_cast<std::size_t>(kSteps) * s.width * s.height);
+    // TSDF semantics: every pixel of every frame maps onto the same base
+    // plane, so all views integrate into the SAME voxels and extract one
+    // surface (the old per-frame stacking asserted kSteps * w * h points).
+    const auto mesh = fusion.build_mesh();
+    REQUIRE(mesh.is_ok());
+    CHECK(mesh.value().vertex_count() > 0);
+    CHECK(mesh.value().triangle_count() > 0);
 }
 
 TEST_CASE("pause/resume reproduces the uninterrupted output bit-for-bit") {

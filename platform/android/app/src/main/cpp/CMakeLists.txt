@@ -29,6 +29,8 @@ add_library(camlidar_jni SHARED
     # Capture increment: unproject + mesh + fusion feed the scan session.
     ${CAMLIDAR_CORE_DIR}/src/DepthUnprojector.cpp
     ${CAMLIDAR_CORE_DIR}/src/ScreenSpaceMesher.cpp
+    ${CAMLIDAR_CORE_DIR}/src/TsdfVolume.cpp
+    ${CAMLIDAR_CORE_DIR}/src/SurfaceExtractor.cpp
     ${CAMLIDAR_CORE_DIR}/src/FusionStage.cpp
     # F2.8/F2.9: depth filter pipeline + mesh post-processing.
     ${CAMLIDAR_CORE_DIR}/src/DepthFilterStage.cpp

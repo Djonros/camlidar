@@ -346,24 +346,30 @@ TEST_CASE("fused mesh with meshing survives pause/resume bit-exactly") {
     PipelineRunConfig pause_config;
     pause_config.chunk_size_bytes = 97;
     pause_config.pause_after_chunks = 1;
+    pause_config.checkpoint_capacity_bytes = 16u * 1024u * 1024u;
     auto paused = split_runner.run(stream.data(), stream.size(), pause_config,
                                    meshing_checkpoint_path().c_str());
     REQUIRE(paused.is_ok());
     CHECK(paused.value().final_status == StageStatus::Paused);
 
     auto resumed = split_runner.resume(
-        stream.data(), stream.size(), PipelineRunConfig{pause_config.chunk_size_bytes, 0},
+        stream.data(), stream.size(),
+        PipelineRunConfig{pause_config.chunk_size_bytes, 0,
+                          16u * 1024u * 1024u},
         meshing_checkpoint_path().c_str());
     REQUIRE(resumed.is_ok());
     CHECK(resumed.value().final_status == StageStatus::Completed);
 
-    REQUIRE(split.points().size() == reference.points().size());
-    CHECK(std::memcmp(split.points().data(), reference.points().data(),
-                      split.points().size() * sizeof(double)) == 0);
-    REQUIRE(split.normals().size() == reference.normals().size());
-    CHECK(std::memcmp(split.normals().data(), reference.normals().data(),
-                      split.normals().size() * sizeof(double)) == 0);
-    REQUIRE(split.triangles().size() == reference.triangles().size());
-    CHECK(std::memcmp(split.triangles().data(), reference.triangles().data(),
-                      split.triangles().size() * sizeof(std::uint32_t)) == 0);
+    const auto ref_mesh = reference.build_mesh();
+    const auto split_mesh = split.build_mesh();
+    REQUIRE(ref_mesh.is_ok());
+    REQUIRE(split_mesh.is_ok());
+    const auto& a = ref_mesh.value();
+    const auto& b = split_mesh.value();
+    REQUIRE(a.triangle_count() == b.triangle_count());
+    REQUIRE(a.vertex_count() == b.vertex_count());
+    if (a.vertex_count() != 0) {
+        CHECK(std::memcmp(a.vertices(), b.vertices(),
+                          a.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }

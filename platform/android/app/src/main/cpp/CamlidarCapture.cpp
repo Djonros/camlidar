@@ -48,11 +48,12 @@ constexpr double kVolumeMaxDistMarginM = 0.2;
 // Last error code from the most recent scan JNI call (CoreError values).
 jint g_last_error = 0;
 
-// Hard cloud cap derived from the 40%-of-RAM budget at scanStart. The
-// fusion stage itself still has its sanity bounds; this keeps a long scan
-// from growing past the memory budget (points + normals are 48 bytes per
-// point; triangles are bounded by points, so points dominate).
+// Hard block cap derived from the 40%-of-RAM budget at scanStart. The TSDF
+// volume grows block-by-block (each block: 4096 voxels * (4 B sdf + 2 B
+// weight) = 24 KiB); a generous per-voxel allowance (6 B) maps the budget to
+// blocks. With voxel_size 8 mm a 1 m^3 sphere needs ~2000 blocks (~48 MB).
 constexpr std::size_t kBytesPerCloudPoint = 48;
+constexpr std::size_t kTsdfBlockVoxels = 4096;
 std::size_t g_max_cloud_points = 0;  // 0 = unlimited (budget unavailable)
 
 // In-memory CDF2/CDF3 replay buffer for scanReprocess. Cap is 200 MiB;
@@ -106,7 +107,11 @@ camlidar::Error refresh_edited_cache_locked() {
     if (g_edited_valid && key == g_edited_key) {
         return camlidar::Error{};
     }
-    camlidar::geometry::Mesh mesh = g_fusion->build_mesh();
+    auto built = g_fusion->build_mesh();
+    if (!built) {
+        return built.error();
+    }
+    camlidar::geometry::Mesh mesh = std::move(built.value());
     auto edited = camlidar::capture::MeshEdit::apply(g_mesh_edit, mesh);
     if (!edited) {
         return edited.error();
@@ -240,15 +245,17 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     }
 
     // Depth validity window mirrors ARCore guidance (developer guide):
-    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh. The step
-    // filter drops pixels between neighbouring depths differing by more
-    // than max_depth_step; depth-from-motion noise grows quadratically
-    // with distance, so the threshold is generous (0.35 m) to keep far
-    // geometry instead of rejecting most of it.
+    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh. max_depth_step
+    // is legacy (v0.1.17 screen-space meshing); the TSDF integration ignores
+    // it, kept for compatibility.
     camlidar::capture::FusionOptions options;
     options.min_depth = 0.3f;
     options.max_depth = kAppMaxDepthM;
     options.max_depth_step = 0.35f;
+    // TSDF voxel size: 8 mm. A 64 mm cube of mesh detail; ~2 mm surface
+    // accuracy from multi-view averaging. Fits the memory budget: a full
+    // 1 m^3 scan sphere is ~2M observed voxels (~12 MB sdf+weight).
+    options.voxel_size = 0.008f;
     // F2.9 cleanup, every step on for the live build. The components step
     // keeps the mesh piece holding the scan sphere center; outliers drop
     // vertices 2 sigma past the mean neighbour distance; fins/shells remove
@@ -309,8 +316,12 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     const std::uint64_t budget =
         camlidar::memory::global_memory_budget().budget_bytes();
     if (budget > 0) {
+        // Map the byte budget to TSDF blocks: one block = 4096 voxels of
+        // (4 B sdf + 2 B weight) = 24 KiB, plus ~50% meshing scratch.
+        const std::uint64_t bytes_per_block =
+            static_cast<std::uint64_t>(kTsdfBlockVoxels) * 6 * 3 / 2;
         g_max_cloud_points =
-            static_cast<std::size_t>(budget / kBytesPerCloudPoint);
+            static_cast<std::size_t>(budget / bytes_per_block);
     }
     return ok();
 }
@@ -376,10 +387,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
         }
     }
 
-    // Budget cap: stop fusing before the cloud outgrows the memory
+    // Budget cap: stop integrating before the volume outgrows the memory
     // budget; the caller surfaces OutOfMemory through the status line.
     if (g_max_cloud_points != 0 &&
-        g_fusion->point_count() >= g_max_cloud_points) {
+        g_fusion->volume_block_count() >= g_max_cloud_points) {
         return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 2});
     }
     maybe_store_frame(reinterpret_cast<const std::uint8_t*>(bytes.data()),
@@ -617,7 +628,11 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
         env->GetByteArrayRegion(path_bytes, 0, size, reinterpret_cast<jbyte*>(path.data()));
     }
 
-    camlidar::geometry::Mesh mesh = g_fusion->build_mesh();
+    auto built = g_fusion->build_mesh();
+    if (!built) {
+        return error_code(built.error());
+    }
+    camlidar::geometry::Mesh mesh = std::move(built.value());
     // The export writes exactly what the viewer shows: the edit overlay
     // (crop/recenter/scale) applies before every writer.
     auto edited = camlidar::capture::MeshEdit::apply(g_mesh_edit, mesh);

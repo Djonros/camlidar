@@ -488,7 +488,11 @@ TEST_CASE("filtered output composes with FusionStage") {
         filter.filtered_bytes().size(), 0, 1});
     REQUIRE(status.is_ok());
     CHECK(fusion.frames_fused() == 1);
-    CHECK(fusion.point_count() == 6);
+    // TSDF: the 6 kept pixels integrate into a surface; the exact extracted
+    // vertex count depends on voxelization, so assert a healthy surface.
+    const auto mesh = fusion.build_mesh();
+    REQUIRE(mesh.is_ok());
+    CHECK(mesh.value().vertex_count() > 0);
 }
 
 TEST_CASE("reference kernels: range/confidence gate via CpuBackend") {

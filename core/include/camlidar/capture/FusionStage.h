@@ -1,45 +1,45 @@
 #pragma once
 
-// Fusion pipeline stage (docs/architecture.md): consumes a CDF2 frame
-// stream (capture/FrameCodec) through the chunked pipeline contract
-// (pipeline/IPipelineStage), unprojects each frame to a world-space
-// surfel cloud (capture/DepthUnprojector: points + screen-space normals)
-// and triangulates each frame's grid (capture/ScreenSpaceMesher).
+// Fusion stage (v0.1.18, TSDF): consumes a CDF2 frame stream (capture/
+// FrameCodec) through the chunked pipeline contract (pipeline/
+// IPipelineStage), ray-integrates each frame into a truncated signed
+// distance field (capture/TsdfVolume) and extracts the fused surface with
+// marching tetrahedra (capture/SurfaceExtractor). Overlapping views of one
+// surface now average into one coherent surface instead of stacking
+// pose-accuracy layers (v0.1.17-and-earlier screen-space cloud accumulation
+// is gone).
 //
 // Chunking: frames may straddle chunk boundaries; the stage buffers partial
 // bytes and only decodes complete frames. The canonical byte stream is
 // therefore "concatenation of encode_frame_bytes() outputs" - the same
 // bytes whether or not chunk borders align with frame borders.
 //
-// Pause/resume: on_pause/on_resume persist the whole accumulated cloud
-// (points + normals + triangles) plus the splitter state with a format
-// marker, version and bounds checks; mismatched state returns
+// Pause/resume: on_pause/on_resume persist the whole TSDF volume (blocks)
+// with a format marker, version and bounds checks; mismatched state returns
 // CheckpointMismatch. Resume in a fresh process reproduces the
 // uninterrupted result bit-for-bit.
 //
-// Determinism: points, normals and triangles are appended in stream order;
-// identical frame streams yield bit-identical meshes on every platform.
+// Determinism: integration and extraction iterate in fixed order
+// (sorted block keys); identical frame streams yield bit-identical meshes on
+// every platform.
 
 #include <cstdint>
 #include <vector>
 
+#include <Eigen/Core>
+
 #include "camlidar/Error.h"
 #include "camlidar/Result.h"
-#include "camlidar/capture/DepthUnprojector.h"
 #include "camlidar/capture/MeshCleanup.h"
+#include "camlidar/capture/SurfaceExtractor.h"
+#include "camlidar/capture/TsdfVolume.h"
+#include "camlidar/capture/VolumeClip.h"
+#include "camlidar/capture/FrameCodec.h"
 #include "camlidar/geometry/Mesh.h"
 #include "camlidar/pipeline/IPipelineStage.h"
 
 namespace camlidar {
 namespace capture {
-
-// Front-gate on fused world points (sphere). Disabled by default so FST2
-// checkpoints stay bit-identical: the clip is not serialized.
-struct VolumeClip {
-    bool enabled = false;
-    double center[3] = {0.0, 0.0, 0.0};
-    double radius = 0.5;
-};
 
 struct FusionOptions {
     // Depth validity window in meters (pixel filter before unprojection).
@@ -53,8 +53,11 @@ struct FusionOptions {
     std::uint64_t require_min_timestamp_ns = 0;
     VolumeClip volume_clip{};
     // F2.9 post-processing applied by build_mesh() (all flags off ->
-    // bit-identical output; the default keeps FST2 replay equivalence).
+    // bit-identical output; the default keeps replay equivalence).
     MeshCleanupConfig cleanup{};
+    // TSDF voxel size in meters. 8 mm default; the platform raises it on
+    // low-RAM devices (smaller volume, coarser mesh).
+    float voxel_size = 0.008f;
 };
 
 class FusionStage final : public pipeline::IPipelineStage {
@@ -64,13 +67,12 @@ public:
 
     explicit FusionStage(FusionOptions options) noexcept;
 
-    // Replaces the volume clip; the next decoded frame reads the new value.
+    // Replaces the volume clip; applies from the next frame (already
+    // integrated voxels are NOT re-gated: the clip prunes new samples only).
     // InvalidArgument when enabled and radius is non-positive or any field
     // is non-finite.
     [[nodiscard]] Result<void, Error> set_volume_clip(VolumeClip clip) noexcept;
-    [[nodiscard]] VolumeClip volume_clip() const noexcept {
-        return options_.volume_clip;
-    }
+    [[nodiscard]] VolumeClip volume_clip() const noexcept { return options_.volume_clip; }
 
     // Replaces the F2.9 cleanup config; build_mesh() reads the new value on
     // the next call (the platform re-centers the components step when the
@@ -78,9 +80,7 @@ public:
     void set_cleanup(MeshCleanupConfig cleanup) noexcept {
         options_.cleanup = cleanup;
     }
-    [[nodiscard]] const MeshCleanupConfig& cleanup() const noexcept {
-        return options_.cleanup;
-    }
+    [[nodiscard]] const MeshCleanupConfig& cleanup() const noexcept { return options_.cleanup; }
 
     [[nodiscard]] std::uint32_t stage_type_id() const noexcept override {
         return kStageTypeId;
@@ -92,39 +92,59 @@ public:
     [[nodiscard]] Result<void, Error> on_pause(pipeline::CheckpointWriter& writer) override;
     [[nodiscard]] Result<void, Error> on_resume(pipeline::CheckpointReader& reader) override;
 
-    // Accumulated cloud; grows monotonically in stream order.
-    [[nodiscard]] const std::vector<double>& points() const noexcept { return points_; }
-    [[nodiscard]] const std::vector<double>& normals() const noexcept { return normals_; }
-    // Triangle vertex indices (flat, 3 per face, across all fused frames).
-    [[nodiscard]] const std::vector<std::uint32_t>& triangles() const noexcept {
-        return triangles_;
-    }
-    [[nodiscard]] std::size_t point_count() const noexcept { return points_.size() / 3; }
-    [[nodiscard]] std::size_t triangle_count() const noexcept {
-        return triangles_.size() / 3;
-    }
+    // Frame counter (monotonic; feeds the edited-mesh cache revision key).
     [[nodiscard]] std::uint32_t frames_fused() const noexcept { return frames_fused_; }
 
-    // Builds the fused Mesh (fresh allocation on every call).
-    [[nodiscard]] geometry::Mesh build_mesh() const;
+    // TSDF volume block count (memory accounting: one block is
+    // 4096 voxels x (4 B sdf + 2 B weight) = 24 KiB).
+    [[nodiscard]] std::size_t volume_block_count() const noexcept {
+        return volume_.block_count();
+    }
+
+    // Builds the fused Mesh (fresh allocation on every call): extracts the
+    // isosurface from the TSDF volume and applies the F2.9 cleanup steps.
+    // All-cleanup-off keeps extraction output byte-identical.
+    [[nodiscard]] Result<geometry::Mesh, Error> build_mesh();
+
+    // ---- Legacy accessors (v0.1.17 API surface) ----
+    // Backed by the last extraction; lazily rebuilt when the volume changed
+    // (frames_fused moved since the last build). Returns the extraction
+    // error when the volume cannot be meshed.
+    [[nodiscard]] const std::vector<double>& points() noexcept;
+    [[nodiscard]] const std::vector<double>& normals() noexcept;
+    [[nodiscard]] const std::vector<std::uint32_t>& triangles() noexcept;
+    [[nodiscard]] std::size_t point_count() noexcept;
+    [[nodiscard]] std::size_t triangle_count() noexcept;
 
 private:
     // Feeds raw bytes through the frame splitter; returns the error of the
     // first malformed frame, if any.
     [[nodiscard]] Result<void, Error> consume_bytes(const std::byte* data, std::size_t size);
 
+    // Decodes and integrates one complete frame (pending_ holds the bytes).
+    [[nodiscard]] Result<void, Error> integrate_frame();
+
+    // Re-extracts the isosurface into the legacy arrays when the volume
+    // changed since the last refresh.
+    void refresh_extraction_locked() noexcept;
+
     FusionOptions options_;
+    TsdfVolume volume_;
 
     // Frame splitter state.
     std::vector<std::uint8_t> pending_;  // partial frame bytes across chunks
     std::size_t current_frame_size_ = 0; // 0 = header not yet seen
 
-    // Fusion state.
+    std::uint32_t frames_fused_ = 0;
+    std::uint64_t last_timestamp_ns_ = 0;
+
+    // Legacy accessor cache: extraction of the current volume.
+    std::uint32_t extracted_for_frames_ = 0;
+    bool extracted_valid_ = false;
+    geometry::Mesh extracted_mesh_;
     std::vector<double> points_;
     std::vector<double> normals_;
     std::vector<std::uint32_t> triangles_;
-    std::uint32_t frames_fused_ = 0;
-    std::uint64_t last_timestamp_ns_ = 0;
 };
 
 }  // namespace capture

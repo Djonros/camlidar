@@ -13,6 +13,8 @@ add_library(camlidar_core STATIC
     src/SyntheticFrameSource.cpp
     src/DepthUnprojector.cpp
     src/ScreenSpaceMesher.cpp
+    src/TsdfVolume.cpp
+    src/SurfaceExtractor.cpp
     src/FusionStage.cpp
     src/DepthFilterStage.cpp
     src/TurntableStage.cpp

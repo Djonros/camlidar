@@ -313,7 +313,9 @@ TEST_CASE("fusion build_mesh applies cleanup from FusionOptions") {
     auto s1 = a.process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.value().data()), bytes.value().size(), 0, 1});
     REQUIRE(s1.is_ok());
-    const Mesh mesh_plain = a.build_mesh();
+    const auto mesh_plain_res = a.build_mesh();
+    REQUIRE(mesh_plain_res.is_ok());
+    const Mesh& mesh_plain = mesh_plain_res.value();
 
     FusionOptions with_cleanup;
     with_cleanup.max_depth_step = 10.0f;
@@ -322,14 +324,18 @@ TEST_CASE("fusion build_mesh applies cleanup from FusionOptions") {
     auto s2 = b.process_chunk(camlidar::pipeline::ChunkView{
         reinterpret_cast<const std::byte*>(bytes.value().data()), bytes.value().size(), 0, 1});
     REQUIRE(s2.is_ok());
-    const Mesh mesh_clean = b.build_mesh();
+    const auto mesh_clean_res = b.build_mesh();
+    REQUIRE(mesh_clean_res.is_ok());
+    const Mesh& mesh_clean = mesh_clean_res.value();
 
     // Same topology (cleanup only smoothed), positions may differ.
     CHECK(mesh_clean.triangle_count() == mesh_plain.triangle_count());
     CHECK(mesh_clean.vertex_count() == mesh_plain.vertex_count());
 
     // And the default config keeps bit-identical output.
-    const Mesh mesh_default = a.build_mesh();
+    const auto mesh_default_res = a.build_mesh();
+    REQUIRE(mesh_default_res.is_ok());
+    const Mesh& mesh_default = mesh_default_res.value();
     CHECK(mesh_default.triangle_count() == mesh_plain.triangle_count());
     CHECK(std::memcmp(mesh_default.vertices(), mesh_plain.vertices(),
                       mesh_plain.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);

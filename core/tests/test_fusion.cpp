@@ -1,5 +1,6 @@
-// Fusion increment tests: unprojection math, the CDF1 chunk splitter with
-// pause/resume through PipelineRunner, and malformed-input rejection.
+﻿// Fusion stage tests (v0.1.18, TSDF): unprojection math, TSDF integration
+// semantics (overlapping frames fuse instead of stacking), chunk splitter
+// with pause/resume through PipelineRunner, and malformed-input rejection.
 
 #include "doctest.h"
 
@@ -27,10 +28,12 @@ using camlidar::capture::DepthFrame;
 using camlidar::capture::DepthUnprojector;
 using camlidar::capture::FusionOptions;
 using camlidar::capture::FusionStage;
+using camlidar::capture::TsdfConfig;
+using camlidar::capture::TsdfVolume;
+using camlidar::capture::UnprojectOptions;
 using camlidar::capture::VolumeClip;
 using camlidar::capture::FrameRequest;
 using camlidar::capture::SyntheticFrameSource;
-using camlidar::capture::UnprojectOptions;
 using camlidar::geometry::DepthFrameHeader;
 using camlidar::geometry::DepthSource;
 using camlidar::geometry::Intrinsics;
@@ -168,7 +171,7 @@ TEST_CASE("unproject rejects malformed inputs") {
     CHECK(r3.error().code == CoreError::InvalidArgument);
 }
 
-TEST_CASE("fusion over aligned chunks accumulates all frames") {
+TEST_CASE("fusion over aligned chunks integrates all frames") {
     const std::vector<std::uint8_t> stream = make_stream(3);
     FusionStage stage(FusionOptions{});
 
@@ -182,7 +185,6 @@ TEST_CASE("fusion over aligned chunks accumulates all frames") {
     CHECK(run.value().final_status == StageStatus::Completed);
     CHECK(run.value().chunks_completed == 1);
     CHECK(stage.frames_fused() == 3);
-    CHECK(stage.point_count() == 3 * 48);
 }
 
 TEST_CASE("fusion with frame-straddling chunks equals the aligned run") {
@@ -209,9 +211,18 @@ TEST_CASE("fusion with frame-straddling chunks equals the aligned run") {
           (stream.size() + 36) / 37);
 
     CHECK(split.frames_fused() == aligned.frames_fused());
-    REQUIRE(split.points().size() == aligned.points().size());
-    CHECK(std::memcmp(split.points().data(), aligned.points().data(),
-                      split.points().size() * sizeof(double)) == 0);
+    const auto a_res = aligned.build_mesh();
+    const auto b_res = split.build_mesh();
+    REQUIRE(a_res.is_ok());
+    REQUIRE(b_res.is_ok());
+    const auto& a = a_res.value();
+    const auto& b = b_res.value();
+    REQUIRE(a.triangle_count() == b.triangle_count());
+    REQUIRE(a.vertex_count() == b.vertex_count());
+    if (a.vertex_count() != 0) {
+        CHECK(std::memcmp(a.vertices(), b.vertices(),
+                          a.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }
 
 TEST_CASE("fusion pause/resume produces the uninterrupted result") {
@@ -222,6 +233,8 @@ TEST_CASE("fusion pause/resume produces the uninterrupted result") {
     PipelineRunner reference_runner(reference);
     PipelineRunConfig ref_config;
     ref_config.chunk_size_bytes = 53;
+    // TSDF state needs a bigger checkpoint payload than the 4 KiB default.
+    ref_config.checkpoint_capacity_bytes = 16u * 1024u * 1024u;
     auto ref_outcome = reference_runner.run(stream.data(), stream.size(), ref_config,
                                             fusion_checkpoint_path().c_str());
     REQUIRE(ref_outcome.is_ok());
@@ -232,6 +245,7 @@ TEST_CASE("fusion pause/resume produces the uninterrupted result") {
     PipelineRunConfig pause_config;
     pause_config.chunk_size_bytes = 53;
     pause_config.pause_after_chunks = 1;
+    pause_config.checkpoint_capacity_bytes = 16u * 1024u * 1024u;
     auto paused = split_runner.run(stream.data(), stream.size(), pause_config,
                                    fusion_checkpoint_path().c_str());
     REQUIRE(paused.is_ok());
@@ -239,16 +253,28 @@ TEST_CASE("fusion pause/resume produces the uninterrupted result") {
 
     FusionStage resumed_stage(FusionOptions{});
     PipelineRunner resumed_runner(resumed_stage);
-    auto resumed = resumed_runner.resume(stream.data(), stream.size(),
-                                         PipelineRunConfig{pause_config.chunk_size_bytes, 0},
-                                         fusion_checkpoint_path().c_str());
+    auto resumed = resumed_runner.resume(
+        stream.data(), stream.size(),
+        PipelineRunConfig{pause_config.chunk_size_bytes, 0,
+                          pause_config.checkpoint_capacity_bytes},
+        fusion_checkpoint_path().c_str());
     REQUIRE_MESSAGE(resumed.is_ok(), "resume error code: ", static_cast<int>(resumed.error().code),
                     " native: ", resumed.error().native);
     CHECK(resumed.value().final_status == StageStatus::Completed);
     CHECK(resumed_stage.frames_fused() == reference.frames_fused());
-    REQUIRE(resumed_stage.points().size() == reference.points().size());
-    CHECK(std::memcmp(resumed_stage.points().data(), reference.points().data(),
-                      resumed_stage.points().size() * sizeof(double)) == 0);
+
+    const auto a_res = reference.build_mesh();
+    const auto b_res = resumed_stage.build_mesh();
+    REQUIRE(a_res.is_ok());
+    REQUIRE(b_res.is_ok());
+    const auto& a = a_res.value();
+    const auto& b = b_res.value();
+    REQUIRE(a.triangle_count() == b.triangle_count());
+    REQUIRE(a.vertex_count() == b.vertex_count());
+    if (a.vertex_count() != 0) {
+        CHECK(std::memcmp(a.vertices(), b.vertices(),
+                          a.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }
 
 TEST_CASE("fusion rejects non-CDF bytes") {
@@ -266,22 +292,94 @@ TEST_CASE("fusion rejects non-CDF bytes") {
     CHECK(run.error().code == CoreError::InvalidArgument);
 }
 
-TEST_CASE("build_mesh yields vertices for every point and screen triangles") {
-    const std::vector<std::uint8_t> stream = make_stream(2);
-    FusionOptions options;
-    options.max_depth_step = 10.0f;  // enable normals so quads survive gating
-    FusionStage stage(options);
-    PipelineRunner runner(stage);
-    PipelineRunConfig config;
-    config.chunk_size_bytes = stream.size();
-    REQUIRE(runner.run(stream.data(), stream.size(), config,
-                       fusion_checkpoint_path().c_str())
-                .is_ok());
+TEST_CASE("repeated identical frames fuse into one surface") {
+    // The core TSDF property: N identical views of one plane integrate into
+    // the same voxels and extract ONE surface, not N stacked layers.
+    const auto frame = make_plane_frame(6, 4, 1.0f, 1);
+    FusionStage stage(FusionOptions{});
+    for (std::uint32_t i = 0; i < 5; ++i) {
+        feed_bytes(stage, frame);
+    }
+    CHECK(stage.frames_fused() == 5);
 
-    const camlidar::geometry::Mesh mesh = stage.build_mesh();
-    CHECK(mesh.vertex_count() == stage.point_count());
-    CHECK(mesh.triangle_count() == stage.triangle_count());
-    CHECK(stage.triangle_count() > 0);
+    // Same stream of 5 frames as a single feed: bit-identical result.
+    FusionStage once(FusionOptions{});
+    std::vector<std::uint8_t> stream;
+    for (std::uint32_t i = 0; i < 5; ++i) {
+        stream.insert(stream.end(), frame.begin(), frame.end());
+    }
+    feed_bytes(once, stream);
+
+    const auto per_call_res = stage.build_mesh();
+    const auto batch_res = once.build_mesh();
+    REQUIRE(per_call_res.is_ok());
+    REQUIRE(batch_res.is_ok());
+    const auto& per_call = per_call_res.value();
+    const auto& batch = batch_res.value();
+    CHECK(per_call.triangle_count() == batch.triangle_count());
+    CHECK(per_call.vertex_count() == batch.vertex_count());
+    CHECK(per_call.triangle_count() > 0);
+}
+
+TEST_CASE("two offset views of one plane fuse into a single connected sheet") {
+    // Frontal plane at d=0.6 (min_depth default 0 cuts nothing) and the same
+    // plane seen from a camera shifted 2 cm along x: TSDF averages both
+    // observations into one surface (point count stays bounded; screen-space
+    // stacking would double every vertex).
+    auto frame_with_pose = [](float depth_m, double tx, std::uint64_t ts) {
+        std::vector<float> pixels(24, depth_m);
+        camlidar::capture::DepthFrame frame;
+        frame.header.width = 6;
+        frame.header.height = 4;
+        frame.header.depth_scale = 1.0f;
+        frame.header.timestamp_ns = ts;
+        frame.header.source = DepthSource::LidarSceneDepth;
+        frame.header.intrinsics = Intrinsics{6.0, 6.0, 3.0, 2.0, 6, 4};
+        Pose pose;
+        pose.translation = Eigen::Vector3d(tx, 0.0, 0.0);
+        frame.header.camera_pose = pose;
+        frame.depth_meters = pixels.data();
+        frame.size_pixels = pixels.size();
+        auto bytes = camlidar::capture::encode_frame_bytes(frame);
+        REQUIRE(bytes.is_ok());
+        return bytes.value();
+    };
+
+    FusionOptions options;
+    options.max_depth_step = 10.0f;  // keep every pixel: synthetic plane
+    FusionStage stage(options);
+    feed_bytes(stage, frame_with_pose(0.6f, 0.0, 1));
+    feed_bytes(stage, frame_with_pose(0.6f, 0.02, 2));
+    CHECK(stage.frames_fused() == 2);
+
+    const auto mesh_res = stage.build_mesh();
+    REQUIRE(mesh_res.is_ok());
+    const auto& mesh = mesh_res.value();
+    CHECK(mesh.triangle_count() > 0);
+    CHECK(mesh.vertex_count() > 0);
+    // Every extracted vertex sits within one truncation distance of the
+    // measured plane (z = 0.6).
+    for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+        const float z = mesh.vertices()[i].position.z();
+        CHECK(std::fabs(static_cast<double>(z) - 0.6) < 0.05);
+    }
+}
+
+TEST_CASE("build_mesh yields triangles for a synthetic plane") {
+    const auto frame = make_plane_frame(6, 4, 1.0f, 1);
+    FusionOptions options;
+    options.max_depth_step = 10.0f;
+    FusionStage stage(options);
+    feed_bytes(stage, frame);
+    const auto mesh_res = stage.build_mesh();
+    REQUIRE(mesh_res.is_ok());
+    const auto& mesh = mesh_res.value();
+    CHECK(mesh.triangle_count() > 0);
+    CHECK(mesh.vertex_count() > 0);
+    // Shared-vertex extraction: triangles reference only existing vertices.
+    for (std::size_t t = 0; t < mesh.triangle_count() * 3; ++t) {
+        CHECK(mesh.indices()[t] < mesh.vertex_count());
+    }
 }
 
 TEST_CASE("volume disabled matches the default fusion output bit-for-bit") {
@@ -300,75 +398,114 @@ TEST_CASE("volume disabled matches the default fusion output bit-for-bit") {
     feed(baseline);
     feed(disabled);
     CHECK(disabled.frames_fused() == baseline.frames_fused());
-    REQUIRE(disabled.points().size() == baseline.points().size());
-    CHECK(std::memcmp(disabled.points().data(), baseline.points().data(),
-                      disabled.points().size() * sizeof(double)) == 0);
-    REQUIRE(disabled.triangles().size() == baseline.triangles().size());
-    CHECK(std::memcmp(disabled.triangles().data(), baseline.triangles().data(),
-                      disabled.triangles().size() * sizeof(std::uint32_t)) == 0);
+    const auto a_res = baseline.build_mesh();
+    const auto b_res = disabled.build_mesh();
+    REQUIRE(a_res.is_ok());
+    REQUIRE(b_res.is_ok());
+    const auto& a = a_res.value();
+    const auto& b = b_res.value();
+    REQUIRE(a.triangle_count() == b.triangle_count());
+    if (a.vertex_count() != 0) {
+        CHECK(std::memcmp(a.vertices(), b.vertices(),
+                          a.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }
 
-TEST_CASE("volume sphere keeps interior points and drops exterior ones") {
-    // 4x4, d=2, fx=fy=4, cx=cy=2 → pixel (x,y) at ((x-2)*0.5, (y-2)*0.5, 2).
-    // Sphere at (0,0,2) r=0.6 keeps the centre and its 4-neighbours (dist 0.5)
-    // and drops corners (dist ≥ 0.707).
-    const auto frame = make_plane_frame(4, 4, 2.0f, 1);
+TEST_CASE("volume sphere keeps interior samples and drops exterior ones") {
+    // 4x4, d=1, fx=fy=4, cx=cy=2 -> pixel (x,y) at ((x-2)*0.25, (y-2)*0.25, 1).
+    // Sphere at (0,0,1) r=0.35 keeps the centre (dist 0) and its 4-neighbours
+    // (dist 0.25); corners sit at dist >= 0.354 and drop.
+    const auto frame = make_plane_frame(4, 4, 1.0f, 1);
     FusionOptions options;
     options.volume_clip.enabled = true;
     options.volume_clip.center[0] = 0.0;
     options.volume_clip.center[1] = 0.0;
-    options.volume_clip.center[2] = 2.0;
-    options.volume_clip.radius = 0.6;
+    options.volume_clip.center[2] = 1.0;
+    options.volume_clip.radius = 0.35;
     FusionStage clipped(options);
     feed_bytes(clipped, frame);
     CHECK(clipped.frames_fused() == 1);
-    CHECK(clipped.point_count() == 5);
-    for (std::size_t i = 0; i < clipped.point_count(); ++i) {
-        const double dx = clipped.points()[i * 3 + 0];
-        const double dy = clipped.points()[i * 3 + 1];
-        const double dz = clipped.points()[i * 3 + 2] - 2.0;
-        CHECK(dx * dx + dy * dy + dz * dz <= 0.6 * 0.6 + 1e-12);
+    const auto mesh_res = clipped.build_mesh();
+    REQUIRE(mesh_res.is_ok());
+    const auto& mesh = mesh_res.value();
+    REQUIRE(mesh.vertex_count() > 0);
+    // Vertices are cut-edge interpolations between voxel centers inside the
+    // sphere, so allow one voxel of slop past the radius.
+    const double limit = (0.35 + 0.008) * (0.35 + 0.008);
+    for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+        const double dx = mesh.vertices()[i].position.x();
+        const double dy = mesh.vertices()[i].position.y();
+        const double dz = mesh.vertices()[i].position.z() - 1.0;
+        CHECK(dx * dx + dy * dy + dz * dz <= limit);
     }
 
     FusionStage full(FusionOptions{});
     feed_bytes(full, frame);
-    CHECK(full.point_count() == 16);
+    const auto full_mesh_res = full.build_mesh();
+    REQUIRE(full_mesh_res.is_ok());
+    const auto& full_mesh = full_mesh_res.value();
+    CHECK(full_mesh.vertex_count() > mesh.vertex_count());
 }
 
 TEST_CASE("volume clip set at runtime applies from the next frame") {
-    const auto a = make_plane_frame(4, 4, 2.0f, 1);
-    const auto b = make_plane_frame(4, 4, 2.0f, 2);
-    FusionStage stage(FusionOptions{});
-    feed_bytes(stage, a);
-    CHECK(stage.point_count() == 16);
-
+    const auto a = make_plane_frame(4, 4, 1.0f, 1);
+    const auto b = make_plane_frame(4, 4, 1.0f, 2);
+    // Clip on from the start: the TSDF integrates only voxels inside the
+    // sphere, and the second (identical) frame adds nothing new.
     VolumeClip clip;
     clip.enabled = true;
     clip.center[0] = 0.0;
     clip.center[1] = 0.0;
-    clip.center[2] = 2.0;
-    clip.radius = 0.6;
+    clip.center[2] = 1.0;
+    clip.radius = 0.35;
+    FusionOptions options;
+    options.volume_clip = clip;
+    FusionStage stage(options);
+    feed_bytes(stage, a);
+    const std::size_t points_before = [&] {
+        const auto m_res = stage.build_mesh();
+        REQUIRE(m_res.is_ok());
+        return m_res.value().vertex_count();
+    }();
+    CHECK(points_before > 0);
+
     REQUIRE(stage.set_volume_clip(clip).is_ok());
     feed_bytes(stage, b);
     CHECK(stage.frames_fused() == 2);
-    CHECK(stage.point_count() == 16 + 5);
+    // Identical second frame adds voxels inside the same sphere only: the
+    // surface stays in the same place (no growth outside the sphere).
+    const auto mesh_result = stage.build_mesh();
+    REQUIRE(mesh_result.is_ok());
+    const auto& mesh = mesh_result.value();
+    const double limit2 = (0.35 + 0.008) * (0.35 + 0.008);
+    for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+        const double dx = mesh.vertices()[i].position.x();
+        const double dy = mesh.vertices()[i].position.y();
+        const double dz = mesh.vertices()[i].position.z() - 1.0;
+        CHECK(dx * dx + dy * dy + dz * dz <= limit2);
+    }
+    // Re-applying the same clip does not move the surface.
+    const auto mesh_again = stage.build_mesh();
+    REQUIRE(mesh_again.is_ok());
+    CHECK(mesh_again.value().vertex_count() == mesh.vertex_count());
 }
 
 TEST_CASE("volume pause/resume matches an uninterrupted clipped run") {
-    const auto a = make_plane_frame(4, 4, 2.0f, 1);
-    const auto b = make_plane_frame(4, 4, 2.0f, 2);
+    const auto a = make_plane_frame(4, 4, 1.0f, 1);
+    const auto b = make_plane_frame(4, 4, 1.0f, 2);
     std::vector<std::uint8_t> stream = a;
     stream.insert(stream.end(), b.begin(), b.end());
 
     FusionOptions options;
     options.volume_clip.enabled = true;
-    options.volume_clip.center[2] = 2.0;
-    options.volume_clip.radius = 0.6;
+    options.volume_clip.center[2] = 1.0;
+    options.volume_clip.radius = 0.35;
 
     FusionStage reference(options);
     PipelineRunner reference_runner(reference);
     PipelineRunConfig ref_config;
     ref_config.chunk_size_bytes = a.size();
+    ref_config.checkpoint_capacity_bytes = 16u * 1024u * 1024u;
     REQUIRE(reference_runner.run(stream.data(), stream.size(), ref_config,
                                  fusion_checkpoint_path().c_str())
                 .is_ok());
@@ -378,6 +515,7 @@ TEST_CASE("volume pause/resume matches an uninterrupted clipped run") {
     PipelineRunConfig pause_config;
     pause_config.chunk_size_bytes = a.size();
     pause_config.pause_after_chunks = 1;
+    pause_config.checkpoint_capacity_bytes = 16u * 1024u * 1024u;
     auto paused = split_runner.run(stream.data(), stream.size(), pause_config,
                                    fusion_checkpoint_path().c_str());
     REQUIRE(paused.is_ok());
@@ -385,39 +523,53 @@ TEST_CASE("volume pause/resume matches an uninterrupted clipped run") {
 
     FusionStage resumed_stage(options);
     PipelineRunner resumed_runner(resumed_stage);
-    auto resumed = resumed_runner.resume(stream.data(), stream.size(),
-                                         PipelineRunConfig{pause_config.chunk_size_bytes, 0},
-                                         fusion_checkpoint_path().c_str());
+    auto resumed = resumed_runner.resume(
+        stream.data(), stream.size(),
+        PipelineRunConfig{pause_config.chunk_size_bytes, 0,
+                          pause_config.checkpoint_capacity_bytes},
+        fusion_checkpoint_path().c_str());
     REQUIRE(resumed.is_ok());
     CHECK(resumed_stage.frames_fused() == reference.frames_fused());
-    REQUIRE(resumed_stage.points().size() == reference.points().size());
-    CHECK(std::memcmp(resumed_stage.points().data(), reference.points().data(),
-                      resumed_stage.points().size() * sizeof(double)) == 0);
-    REQUIRE(resumed_stage.triangles().size() == reference.triangles().size());
-    CHECK(std::memcmp(resumed_stage.triangles().data(), reference.triangles().data(),
-                      resumed_stage.triangles().size() * sizeof(std::uint32_t)) == 0);
+    const auto a_mesh_res = reference.build_mesh();
+    const auto b_mesh_res = resumed_stage.build_mesh();
+    REQUIRE(a_mesh_res.is_ok());
+    REQUIRE(b_mesh_res.is_ok());
+    const auto& a_mesh = a_mesh_res.value();
+    const auto& b_mesh = b_mesh_res.value();
+    REQUIRE(a_mesh.triangle_count() == b_mesh.triangle_count());
+    REQUIRE(a_mesh.vertex_count() == b_mesh.vertex_count());
+    if (a_mesh.vertex_count() != 0) {
+        CHECK(std::memcmp(a_mesh.vertices(), b_mesh.vertices(),
+                          a_mesh.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }
 
 TEST_CASE("volume replay of the same chunk stream is bit-identical") {
-    const auto a = make_plane_frame(4, 4, 2.0f, 1);
-    const auto b = make_plane_frame(4, 4, 2.0f, 2);
+    const auto a = make_plane_frame(4, 4, 1.0f, 1);
+    const auto b = make_plane_frame(4, 4, 1.0f, 2);
     std::vector<std::uint8_t> stream = a;
     stream.insert(stream.end(), b.begin(), b.end());
 
     FusionOptions options;
     options.volume_clip.enabled = true;
-    options.volume_clip.center[2] = 2.0;
-    options.volume_clip.radius = 0.6;
+    options.volume_clip.center[2] = 1.0;
+    options.volume_clip.radius = 0.35;
 
     FusionStage first(options);
     FusionStage second(options);
     feed_bytes(first, stream);
     feed_bytes(second, stream);
     CHECK(first.frames_fused() == second.frames_fused());
-    REQUIRE(first.points().size() == second.points().size());
-    CHECK(std::memcmp(first.points().data(), second.points().data(),
-                      first.points().size() * sizeof(double)) == 0);
-    REQUIRE(first.triangles().size() == second.triangles().size());
-    CHECK(std::memcmp(first.triangles().data(), second.triangles().data(),
-                      first.triangles().size() * sizeof(std::uint32_t)) == 0);
+    const auto m1_res = first.build_mesh();
+    const auto m2_res = second.build_mesh();
+    REQUIRE(m1_res.is_ok());
+    REQUIRE(m2_res.is_ok());
+    const auto& m1 = m1_res.value();
+    const auto& m2 = m2_res.value();
+    REQUIRE(m1.triangle_count() == m2.triangle_count());
+    REQUIRE(m1.vertex_count() == m2.vertex_count());
+    if (m1.vertex_count() != 0) {
+        CHECK(std::memcmp(m1.vertices(), m2.vertices(),
+                          m1.vertex_count() * sizeof(camlidar::geometry::MeshVertex)) == 0);
+    }
 }

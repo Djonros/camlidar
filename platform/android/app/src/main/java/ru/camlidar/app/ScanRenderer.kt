@@ -1158,12 +1158,16 @@ class ScanRenderer(
         // Portrait-locked activity; camera-to-display rotation is fixed.
         private const val rotation0 = 0
 
-        // Keyframe gate: a frame is fused when the camera rotated >= 2 deg
-        // or translated >= 2 cm since the last fused frame; otherwise at
-        // most 30 consecutive frames are skipped before one fuses anyway.
-        private const val KEYFRAME_MIN_ROTATION_RAD = 2.0 * Math.PI / 180.0
-        private const val KEYFRAME_MIN_TRANSLATION_SQ = 0.02 * 0.02
-        private const val KEYFRAME_MAX_SKIP = 30
+        // Keyframe gate: a frame is fused when the camera rotated >= 1 deg
+        // or translated >= 1 cm since the last fused frame; otherwise at
+        // most 12 consecutive frames are skipped before one fuses anyway.
+        // Denser than v0.1.17 (2 deg / 2 cm / 30): the TSDF averages noise
+        // across overlapping frames, so more frames = cleaner surface, and
+        // voxel averaging bounds the growth that the old keyframe gate
+        // existed to prevent.
+        private const val KEYFRAME_MIN_ROTATION_RAD = 1.0 * Math.PI / 180.0
+        private const val KEYFRAME_MIN_TRANSLATION_SQ = 0.01 * 0.01
+        private const val KEYFRAME_MAX_SKIP = 12
 
         // Status budget: after this many fresh-session attempts the error
         // stays on screen (with "stopped") and retries stop until a
