@@ -61,9 +61,12 @@ fun MeshViewerScreen(
 ) {
     val context = LocalContext.current
     val s = L10n.strings(lang)
-    // Raw cloud counts (what scanStats reports) gate the whole viewer body:
-    // the edited counts can legitimately hit zero when a crop removes
-    // everything, and the edit panel with "Reset edits" must stay reachable.
+    // Raw cloud counts (what scanStats reports) gate the controls below the
+    // GL view: the edited counts can legitimately hit zero when a crop
+    // removes everything, and the edit panel with "Reset edits" must stay
+    // reachable. The GL view itself is always composed - the stats callback
+    // is posted by the renderer's draw loop, so hiding the view whenever
+    // rawPoints is still zero would deadlock the screen on "empty".
     var rawPoints by remember { mutableStateOf(0L) }
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
@@ -197,28 +200,35 @@ fun MeshViewerScreen(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
-        if (rawPoints <= 0L) {
-            Text(text = s.viewerEmpty, style = MaterialTheme.typography.bodyMedium)
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { glView },
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { glView },
+            )
+            if (rawPoints <= 0L) {
+                Text(
+                    text = s.viewerEmpty,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier
+                        .align(androidx.compose.ui.Alignment.Center)
+                        .padding(8.dp),
                 )
-                if (cropArmed) {
-                    Text(
-                        text = s.editCropArmed,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier
-                            .align(androidx.compose.ui.Alignment.Center)
-                            .padding(8.dp),
-                    )
-                }
             }
+            if (cropArmed) {
+                Text(
+                    text = s.editCropArmed,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier
+                        .align(androidx.compose.ui.Alignment.Center)
+                        .padding(8.dp),
+                )
+            }
+        }
+        if (rawPoints > 0L) {
             Text(
                 text = L10n.sub3(s.scanStatsLine, "$points", "$points", "$triangles"),
                 style = MaterialTheme.typography.bodySmall,
