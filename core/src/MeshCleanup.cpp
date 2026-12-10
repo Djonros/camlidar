@@ -887,18 +887,64 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
                 loop_closed = true;
                 break;
             }
-            // The unique outgoing boundary edge from `current` not consumed
-            // by an earlier loop or this walk.
+            // Successor of the boundary half-edge a->b at its tip b: the
+            // outgoing boundary half-edge whose direction is the first ray
+            // strictly counter-clockwise from dir(b->a) around the owner
+            // triangle's normal, angles normalized to (0, 2*pi). The wedge
+            // directly CCW of dir(b->a) cannot contain a triangle - such a
+            // triangle would hold the missing twin of a->b - so the
+            // nearest ray bounds the same gap, reflex corners included
+            // (their exit ray sits past pi and must not compare negative).
+            // Two hole loops sharing a pinch vertex each pick their own
+            // sector's edge and close independently; the old rule demanded
+            // a unique outgoing edge (fan_out == 1), which a grid of
+            // voxel-sized holes sharing corners never has, so every walk
+            // aborted and nothing filled.
             std::uint32_t next_edge = kNoEdge;
-            std::uint32_t fan_out = 0;
-            for (std::uint32_t e = head[current]; e != kNoEdge; e = bucket_next[e]) {
-                if (consumed[e] != 0 || visit_stamp[e] == walk_id) {
-                    continue;
+            const Vector3f tip = mesh.vertices()[current].position;
+            const Vector3f ref =
+                mesh.vertices()[boundary[current_edge].a].position - tip;
+            if (ref.squaredNorm() > 0.0f) {
+                const std::uint32_t owner_tri = boundary[current_edge].owner;
+                const Vector3f p0 = mesh.vertices()
+                                        [mesh.indices()[static_cast<std::size_t>(owner_tri) * 3 + 0]]
+                                            .position;
+                const Vector3f p1 = mesh.vertices()
+                                        [mesh.indices()[static_cast<std::size_t>(owner_tri) * 3 + 1]]
+                                            .position;
+                const Vector3f p2 = mesh.vertices()
+                                        [mesh.indices()[static_cast<std::size_t>(owner_tri) * 3 + 2]]
+                                            .position;
+                const Vector3f axis = (p1 - p0).cross(p2 - p0);
+                if (axis.squaredNorm() > 0.0f) {
+                    double best_angle = 0.0;
+                    for (std::uint32_t e = head[current]; e != kNoEdge;
+                         e = bucket_next[e]) {
+                        if (consumed[e] != 0 || visit_stamp[e] == walk_id) {
+                            continue;
+                        }
+                        const Vector3f cand =
+                            mesh.vertices()[boundary[e].b].position - tip;
+                        if (cand.squaredNorm() <= 0.0f) {
+                            continue;
+                        }
+                        double angle = std::atan2(
+                            static_cast<double>(axis.dot(ref.cross(cand))),
+                            static_cast<double>(ref.dot(cand)));
+                        if (angle < 0.0) {
+                            angle += 6.283185307179586;  // reflex corner
+                        }
+                        if (angle <= 1e-12) {
+                            continue;  // collinear: zero-width gap, skip
+                        }
+                        if (next_edge == kNoEdge || angle < best_angle) {
+                            best_angle = angle;
+                            next_edge = e;
+                        }
+                    }
                 }
-                ++fan_out;
-                next_edge = e;
             }
-            if (fan_out != 1) {
+            if (next_edge == kNoEdge) {
                 loop_valid = false;
                 break;
             }

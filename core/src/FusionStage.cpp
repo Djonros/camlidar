@@ -342,6 +342,7 @@ Result<geometry::Mesh, Error> FusionStage::build_mesh() {
     const MeshCleanupConfig& cleanup = options_.cleanup;
     if (cleanup.components_enabled || cleanup.outliers_enabled ||
         cleanup.shells_enabled || cleanup.fins_enabled ||
+        (cleanup.holes_enabled && cleanup.max_hole_boundary_edges > 0) ||
         (cleanup.smoothing_enabled && cleanup.smoothing_iterations > 0)) {
         (void)MeshCleanup::apply(cleanup, mesh);
     }

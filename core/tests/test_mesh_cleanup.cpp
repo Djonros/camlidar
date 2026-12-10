@@ -381,6 +381,75 @@ TEST_CASE("holes: large loop over the edge budget stays open") {
     CHECK(mesh.vertex_count() == 8);
 }
 
+// Regression: TSDF extraction drops whole voxels, so neighboring holes
+// share a corner vertex (pinch). The old walk demanded a unique outgoing
+// boundary edge at every hop (fan_out == 1); at the shared corner two
+// outgoing edges exist, every walk aborted and the whole grid of voxel
+// holes stayed open. The angular successor picks each gap's own exit ray,
+// so both loops close and fill independently.
+TEST_CASE("holes: two holes sharing a pinch vertex fill independently") {
+    Mesh mesh;
+    // 5x5 vertices over [-0.5,3.5]^2; cells (1,1) and (2,2) missing:
+    // two interior square holes touching only at the shared corner
+    // P(2,2) = (1.5,1.5). 14 cells, two CCW triangles each.
+    for (int j = 0; j <= 4; ++j) {
+        for (int i = 0; i <= 4; ++i) {
+            mesh.add_vertex(vxyz(static_cast<float>(i) - 0.5f,
+                                 static_cast<float>(j) - 0.5f, 0.0f));
+        }
+    }
+    auto vid = [](int i, int j) { return static_cast<std::uint32_t>(5 * j + i); };
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            if ((i == 1 && j == 1) || (i == 2 && j == 2)) {
+                continue;  // the two holes
+            }
+            mesh.add_triangle(vid(i, j), vid(i + 1, j), vid(i + 1, j + 1));
+            mesh.add_triangle(vid(i, j), vid(i + 1, j + 1), vid(i, j + 1));
+        }
+    }
+    REQUIRE(mesh.vertex_count() == 25);
+    REQUIRE(mesh.triangle_count() == 28);
+
+    MeshCleanupConfig config = all_off();
+    config.holes_enabled = true;
+    const auto stats = MeshCleanup::apply(config, mesh);
+    REQUIRE(stats.is_ok());
+
+    // Both 4-edge hole loops fill (8 fan triangles, 2 centroids); the
+    // outer 16-edge silhouette stays open.
+    CHECK(stats.value().hole_triangles_added == 8);
+    CHECK(mesh.triangle_count() == 36);
+    CHECK(mesh.vertex_count() == 27);
+
+    // Each added triangle fans from one of the two new centroids.
+    std::size_t fan_first = 0;
+    std::size_t fan_second = 0;
+    for (std::size_t t = 28; t < mesh.triangle_count(); ++t) {
+        const std::uint32_t a = mesh.indices()[t * 3 + 0];
+        const std::uint32_t b = mesh.indices()[t * 3 + 1];
+        const std::uint32_t c = mesh.indices()[t * 3 + 2];
+        const bool has_first = a == 25 || b == 25 || c == 25;
+        const bool has_second = a == 26 || b == 26 || c == 26;
+        REQUIRE(has_first != has_second);
+        if (has_first) {
+            ++fan_first;
+        } else {
+            ++fan_second;
+        }
+    }
+    CHECK(fan_first == 4);
+    CHECK(fan_second == 4);
+
+    // Planar patch: every triangle (old and new) keeps the +z winding.
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const Eigen::Vector3f a = mesh.vertices()[mesh.indices()[t * 3 + 0]].position;
+        const Eigen::Vector3f b = mesh.vertices()[mesh.indices()[t * 3 + 1]].position;
+        const Eigen::Vector3f c = mesh.vertices()[mesh.indices()[t * 3 + 2]].position;
+        CHECK((b - a).cross(c - a).z() > 0.0f);
+    }
+}
+
 // Regression: a long open strip has a boundary twice its length plus one
 // silhouette edge; every boundary edge seeds a walk in the old code and
 // each hop rescanned the whole boundary array, so tens of thousands of
