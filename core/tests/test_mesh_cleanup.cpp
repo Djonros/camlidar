@@ -381,6 +381,43 @@ TEST_CASE("holes: large loop over the edge budget stays open") {
     CHECK(mesh.vertex_count() == 8);
 }
 
+// Regression: a long open strip has a boundary twice its length plus one
+// silhouette edge; every boundary edge seeds a walk in the old code and
+// each hop rescanned the whole boundary array, so tens of thousands of
+// edges made the mesh build hang (the viewer's stats gate showed "empty"
+// forever). The bucketed walk must stay linear and leave the sheet open.
+TEST_CASE("holes: long open strip walks in linear time, stays open") {
+    Mesh mesh;
+    // A 1x6000 grid strip (12000 triangles): zigzag quads sharing long
+    // interior edges, boundary = outer chain only. A closed fan or a wide
+    // grid would make later steps (outliers/fins/shells) quadratic too;
+    // holes_enabled is the only step on, so the strip bounds the walk.
+    constexpr int kQuads = 6000;
+    const std::uint32_t base = static_cast<std::uint32_t>(mesh.vertex_count());
+    for (int i = 0; i <= kQuads; ++i) {
+        mesh.add_vertex(vxyz(static_cast<float>(i), -0.5f, 0.0f));
+        mesh.add_vertex(vxyz(static_cast<float>(i), 0.5f, 0.0f));
+    }
+    for (int i = 0; i < kQuads; ++i) {
+        const std::uint32_t bl = base + 2u * static_cast<std::uint32_t>(i);
+        const std::uint32_t br = bl + 2u;
+        mesh.add_triangle(bl + 0, br + 0, br + 1);
+        mesh.add_triangle(bl + 0, br + 1, bl + 1);
+    }
+    REQUIRE(mesh.vertex_count() == static_cast<std::size_t>(2 * kQuads + 2));
+    REQUIRE(mesh.triangle_count() == static_cast<std::size_t>(2 * kQuads));
+
+    MeshCleanupConfig config = all_off();
+    config.holes_enabled = true;
+    const auto stats = MeshCleanup::apply(config, mesh);
+    REQUIRE(stats.is_ok());
+    // Silhouette loop: owners agree with the walk, never fills. The walk
+    // hits the budget (64) on every seed without consuming anything.
+    CHECK(stats.value().hole_triangles_added == 0);
+    CHECK(mesh.triangle_count() == static_cast<std::size_t>(2 * kQuads));
+    CHECK(mesh.vertex_count() == static_cast<std::size_t>(2 * kQuads + 2));
+}
+
 TEST_CASE("holes: closed manifold mesh adds nothing") {
     Mesh mesh;
     add_ground_quad(mesh);

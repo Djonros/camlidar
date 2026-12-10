@@ -474,8 +474,20 @@ private class MeshViewerRenderer(
             }
         }
         val stats = CamlidarCapture.scanStats()
+        if (stats == null) {
+            mainHandler.post { onStats(0, 0, 0, 0) }
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+            return
+        }
+        // Post the raw counts before the edit-info read: scanMeshEditInfo
+        // holds the fusion mutex while the mesh build runs (cleanup steps
+        // included), and that build can take a while on a fresh scan -
+        // posting first keeps the screen off the "empty" gate meanwhile.
+        mainHandler.post { onStats(stats[1], 0, 0, 0) }
         val editInfo = CamlidarCapture.scanMeshEditInfo()
-        if (stats == null || editInfo == null) {
+        if (editInfo == null) {
+            // The fusion session died between the two reads (Reset): the
+            // empty gate must win over the counts posted above.
             mainHandler.post { onStats(0, 0, 0, 0) }
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             return

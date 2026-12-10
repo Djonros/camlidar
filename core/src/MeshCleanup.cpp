@@ -826,12 +826,33 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
         return;
     }
 
-    // Deterministic walk: sort by source vertex; next[b] resolves each hop.
+    // Deterministic walk: boundary edges bucketed by source vertex (CSR
+    // chains over the sorted-by-source array), so every hop touches only
+    // the edges leaving the current vertex. A full rescan per hop made the
+    // walk quadratic in the boundary size - a real scan's open sheet
+    // silhouette (tens of thousands of edges, never closed within the
+    // budget, never consumed) re-seeds every edge and hung the mesh build,
+    // which the viewer waits on behind its stats gate.
     std::sort(boundary.begin(), boundary.end(),
               [](const BoundaryEdge& l, const BoundaryEdge& r) { return l.a < r.a; });
 
     const int edge_budget = std::max(1, config.max_hole_boundary_edges);
+    constexpr std::uint32_t kNoEdge = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> head(vertices, kNoEdge);
+    std::vector<std::uint32_t> bucket_next(boundary.size(), kNoEdge);
+    for (std::size_t e = boundary.size(); e-- > 0;) {
+        bucket_next[e] = head[boundary[e].a];
+        head[boundary[e].a] = static_cast<std::uint32_t>(e);
+    }
+
     std::vector<std::uint8_t> consumed(boundary.size(), 0);
+    // Per-walk stamps instead of per-seed allocations: one id marks the
+    // edges and vertices touched by the current walk, and the walked-edge
+    // list keeps promoting a closed loop to consumed bounded by the budget.
+    std::vector<std::uint32_t> visit_stamp(boundary.size(), 0);
+    std::vector<std::uint32_t> vertex_stamp(vertices, 0);
+    std::uint32_t walk_id = 0;
+    std::vector<std::uint32_t> walk_edges;
     std::vector<std::uint32_t> loop;
     std::vector<std::uint32_t> loop_owners;
     bool loop_closed = false;
@@ -843,8 +864,10 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
         if (consumed[seed] != 0) {
             continue;
         }
+        ++walk_id;
         loop.clear();
         loop_owners.clear();
+        walk_edges.clear();
         loop_closed = false;
         loop_valid = true;
         loop_simple = true;
@@ -852,10 +875,11 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
         loop_start = boundary[seed].a;
         std::uint32_t current = boundary[seed].a;
         std::size_t current_edge = seed;
-        std::vector<std::uint8_t> local_consumed(boundary.size(), 0);
         do {
-            local_consumed[current_edge] = 1;
+            visit_stamp[current_edge] = walk_id;
+            walk_edges.push_back(static_cast<std::uint32_t>(current_edge));
             loop.push_back(current);
+            vertex_stamp[current] = walk_id;
             loop_owners.push_back(boundary[current_edge].owner);
             ++loop_edges;
             current = boundary[current_edge].b;
@@ -863,25 +887,22 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
                 loop_closed = true;
                 break;
             }
-            // Find the unique outgoing boundary edge from `current` not yet
-            // consumed by this walk.
-            std::size_t next_edge = std::numeric_limits<std::size_t>::max();
+            // The unique outgoing boundary edge from `current` not consumed
+            // by an earlier loop or this walk.
+            std::uint32_t next_edge = kNoEdge;
             std::uint32_t fan_out = 0;
-            for (std::size_t e = 0; e < boundary.size(); ++e) {
-                if (local_consumed[e] != 0 || consumed[e] != 0) {
+            for (std::uint32_t e = head[current]; e != kNoEdge; e = bucket_next[e]) {
+                if (consumed[e] != 0 || visit_stamp[e] == walk_id) {
                     continue;
                 }
-                if (boundary[e].a == current) {
-                    ++fan_out;
-                    next_edge = e;
-                }
+                ++fan_out;
+                next_edge = e;
             }
             if (fan_out != 1) {
                 loop_valid = false;
                 break;
             }
-            if (std::find(loop.begin(), loop.end(),
-                          static_cast<std::uint32_t>(current)) != loop.end()) {
+            if (vertex_stamp[current] == walk_id) {
                 loop_simple = false;
                 break;
             }
@@ -892,10 +913,8 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
             loop_edges < 3) {
             continue;
         }
-        for (std::size_t e = 0; e < boundary.size(); ++e) {
-            if (local_consumed[e] != 0) {
-                consumed[e] = 1;
-            }
+        for (const std::uint32_t e : walk_edges) {
+            consumed[e] = 1;
         }
 
         // Centroid fan: triangles (loop[i], loop[i+1], centroid) keep the
