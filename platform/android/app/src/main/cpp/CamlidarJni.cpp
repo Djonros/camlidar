@@ -33,7 +33,7 @@ extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_ru_camlidar_app_CamlidarJni_coreVersion(JNIEnv* env, jobject /*thiz*/) {
-    return make_jstring(env, "0.1.22");
+    return make_jstring(env, "0.1.23");
 }
 
 JNIEXPORT jstring JNICALL
