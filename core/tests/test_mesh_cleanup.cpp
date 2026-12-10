@@ -35,6 +35,14 @@ using camlidar::capture::FusionStage;
 using camlidar::geometry::Mesh;
 using camlidar::geometry::MeshVertex;
 
+// Triangle area (duplicated from MeshCleanup internals for assertions).
+static double triangle_area(const Eigen::Vector3f& a, const Eigen::Vector3f& b,
+                            const Eigen::Vector3f& c) {
+    const Eigen::Vector3d ad = (b - a).cast<double>();
+    const Eigen::Vector3d bd = (c - a).cast<double>();
+    return 0.5 * ad.cross(bd).norm();
+}
+
 // Builds a triangle-free helper: vertex from xyz.
 MeshVertex vxyz(float x, float y, float z) {
     MeshVertex v;
@@ -68,12 +76,38 @@ void add_island(Mesh& mesh, Eigen::Vector3f offset) {
              -0.05f + offset.x(), 0.05f + offset.y(), offset.z());
 }
 
+// An annulus at z: diamond outer boundary (corners at (0,-0.6), (0.6,0),
+// (0,0.6), (-0.6,0)) around a square hole ((-0.2,-0.2)..(0.2,0.2)). Four
+// side bands, two CCW triangles each: 8 vertices, 8 triangles, no T-
+// junctions - exactly one 4-edge hole loop and one 4-edge silhouette loop.
+static void add_ground_quad_with_hole(Mesh& mesh, float z = 0.0f) {
+    const std::uint32_t b = static_cast<std::uint32_t>(mesh.vertex_count());
+    mesh.add_vertex(vxyz(0.0f, -0.6f, z));    // O0 bottom corner
+    mesh.add_vertex(vxyz(0.6f, 0.0f, z));     // O1 right
+    mesh.add_vertex(vxyz(0.0f, 0.6f, z));     // O2 top
+    mesh.add_vertex(vxyz(-0.6f, 0.0f, z));    // O3 left
+    mesh.add_vertex(vxyz(-0.2f, -0.2f, z));   // H0
+    mesh.add_vertex(vxyz(0.2f, -0.2f, z));    // H1
+    mesh.add_vertex(vxyz(0.2f, 0.2f, z));     // H2
+    mesh.add_vertex(vxyz(-0.2f, 0.2f, z));    // H3
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t o = b + static_cast<std::uint32_t>(i);
+        const std::uint32_t on = b + static_cast<std::uint32_t>((i + 1) % 4);
+        const std::uint32_t h = b + 4u + static_cast<std::uint32_t>(i);
+        const std::uint32_t hn = b + 4u + static_cast<std::uint32_t>((i + 1) % 4);
+        // CCW band: (O_i, O_{i+1}, H_{i+1}) and (O_i, H_{i+1}, H_i).
+        mesh.add_triangle(o, on, hn);
+        mesh.add_triangle(o, hn, h);
+    }
+}
+
 MeshCleanupConfig all_off() {
     MeshCleanupConfig config;
     config.components_enabled = false;
     config.outliers_enabled = false;
     config.fins_enabled = false;
     config.shells_enabled = false;
+    config.holes_enabled = false;
     config.smoothing_enabled = false;
     return config;
 }
@@ -284,6 +318,81 @@ TEST_CASE("index out of range is rejected") {
     const auto stats = MeshCleanup::apply(config, mesh);
     REQUIRE_FALSE(stats.is_ok());
     CHECK(stats.error().code == CoreError::InvalidArgument);
+}
+
+TEST_CASE("holes: small square hole fills with centroid fan, winding consistent") {
+    Mesh mesh;
+    add_ground_quad_with_hole(mesh);
+    REQUIRE(mesh.triangle_count() == 8);
+    REQUIRE(mesh.vertex_count() == 8);
+
+    MeshCleanupConfig config = all_off();
+    config.holes_enabled = true;
+    const auto stats = MeshCleanup::apply(config, mesh);
+    REQUIRE(stats.is_ok());
+
+    // 4 hole boundary edges -> 4 fan triangles + 1 centroid vertex; the
+    // outer silhouette (owners agree with the walk) stays open.
+    CHECK(stats.value().hole_triangles_added == 4);
+    CHECK(mesh.triangle_count() == 12);
+    CHECK(mesh.vertex_count() == 9);
+
+    // Every added triangle references the centroid (vertex 8).
+    std::size_t fan_tris = 0;
+    double total_area = 0.0;
+    for (std::size_t t = 8; t < mesh.triangle_count(); ++t) {
+        const std::uint32_t a = mesh.indices()[t * 3 + 0];
+        const std::uint32_t b = mesh.indices()[t * 3 + 1];
+        const std::uint32_t c = mesh.indices()[t * 3 + 2];
+        const bool has_centroid = a == 8 || b == 8 || c == 8;
+        REQUIRE(has_centroid);
+        total_area += triangle_area(mesh.vertices()[a].position,
+                                    mesh.vertices()[b].position,
+                                    mesh.vertices()[c].position);
+        ++fan_tris;
+    }
+    CHECK(fan_tris == 4);
+    // Hole is 0.4x0.4 = 0.16 m^2; the centroid fan covers it exactly.
+    CHECK(total_area > 0.15);
+
+    // Winding: all normals +z on the planar patch.
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const Eigen::Vector3f a = mesh.vertices()[mesh.indices()[t * 3 + 0]].position;
+        const Eigen::Vector3f b = mesh.vertices()[mesh.indices()[t * 3 + 1]].position;
+        const Eigen::Vector3f c = mesh.vertices()[mesh.indices()[t * 3 + 2]].position;
+        const Eigen::Vector3f n = (b - a).cross(c - a);
+        CHECK(n.z() > 0.0f);
+    }
+}
+
+TEST_CASE("holes: large loop over the edge budget stays open") {
+    Mesh mesh;
+    // Same quad with hole, but the budget caps the loop walk.
+    add_ground_quad_with_hole(mesh);
+    REQUIRE(mesh.triangle_count() == 8);
+
+    MeshCleanupConfig config = all_off();
+    config.holes_enabled = true;
+    config.max_hole_boundary_edges = 3;  // hole loop is 4 edges
+    const auto stats = MeshCleanup::apply(config, mesh);
+    REQUIRE(stats.is_ok());
+    CHECK(stats.value().hole_triangles_added == 0);
+    CHECK(mesh.triangle_count() == 8);
+    CHECK(mesh.vertex_count() == 8);
+}
+
+TEST_CASE("holes: closed manifold mesh adds nothing") {
+    Mesh mesh;
+    add_ground_quad(mesh);
+    REQUIRE(mesh.triangle_count() == 2);
+
+    MeshCleanupConfig config = all_off();
+    config.holes_enabled = true;
+    const auto stats = MeshCleanup::apply(config, mesh);
+    REQUIRE(stats.is_ok());
+    CHECK(stats.value().hole_triangles_added == 0);
+    CHECK(mesh.triangle_count() == 2);
+    CHECK(mesh.vertex_count() == 4);
 }
 
 TEST_CASE("fusion build_mesh applies cleanup from FusionOptions") {

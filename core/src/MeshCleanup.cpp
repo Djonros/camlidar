@@ -757,7 +757,207 @@ void drop_zero_thickness_shells(const MeshCleanupConfig& config, geometry::Mesh&
     }
 }
 
-// ---- Step 4: masked Laplacian smoothing ----
+// ---- Step 4: small-hole fill ----
+
+// Finds boundary edges (owned by exactly one triangle), chains them into
+// closed loops and triangulates the loops within the edge budget. Only
+// interior hole loops fill: as directed half-edges of their owning
+// triangles, hole boundaries run clockwise around the missing region, so
+// the loop newell normal opposes the owners' face normal (dot < 0); the
+// outer sheet silhouette runs with it (dot > 0) and stays open. Each
+// filled hole gets one centroid vertex; patch triangles reverse the walk
+// so patch normals match the surface.
+void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
+                      MeshCleanupStats& stats) {
+    const std::size_t vertices = mesh.vertex_count();
+    const std::size_t triangles = mesh.triangle_count();
+    if (vertices == 0 || triangles == 0) {
+        return;
+    }
+
+    // Boundary edges: sorted (a,b) with a<b, one owning triangle each.
+    struct BoundaryEdge {
+        std::uint32_t a;
+        std::uint32_t b;
+        std::uint32_t owner;  // the single triangle across this edge
+    };
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> halfedges;
+    halfedges.reserve(triangles * 3);
+    for (std::size_t t = 0; t < triangles; ++t) {
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t a = mesh.indices()[t * 3 + static_cast<std::size_t>(k)];
+            const std::uint32_t b =
+                mesh.indices()[t * 3 + static_cast<std::size_t>((k + 1) % 3)];
+            if (a == b) {
+                continue;  // degenerate edge
+            }
+            const std::uint64_t packed =
+                static_cast<std::uint64_t>(std::min(a, b)) << 32 | std::max(a, b);
+            halfedges.emplace_back(packed, static_cast<std::uint32_t>(t));
+        }
+    }
+    std::sort(halfedges.begin(), halfedges.end());
+
+    // Single-ownership directed edges keep the loop orientation.
+    std::vector<BoundaryEdge> boundary;
+    for (std::size_t i = 0; i < halfedges.size();) {
+        const std::uint64_t key = halfedges[i].first;
+        std::size_t j = i;
+        while (j < halfedges.size() && halfedges[j].first == key) {
+            ++j;
+        }
+        if (j - i == 1) {
+            const std::uint32_t t = halfedges[i].second;
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t a = mesh.indices()[t * 3 + static_cast<std::size_t>(k)];
+                const std::uint32_t b =
+                    mesh.indices()[t * 3 + static_cast<std::size_t>((k + 1) % 3)];
+                const std::uint64_t packed = static_cast<std::uint64_t>(std::min(a, b)) << 32 |
+                                             std::max(a, b);
+                if (packed == key && a != b) {
+                    boundary.push_back({a, b, t});
+                    break;
+                }
+            }
+        }
+        i = j;
+    }
+    if (boundary.empty()) {
+        return;
+    }
+
+    // Deterministic walk: sort by source vertex; next[b] resolves each hop.
+    std::sort(boundary.begin(), boundary.end(),
+              [](const BoundaryEdge& l, const BoundaryEdge& r) { return l.a < r.a; });
+
+    const int edge_budget = std::max(1, config.max_hole_boundary_edges);
+    std::vector<std::uint8_t> consumed(boundary.size(), 0);
+    std::vector<std::uint32_t> loop;
+    std::vector<std::uint32_t> loop_owners;
+    bool loop_closed = false;
+    bool loop_valid = false;
+    bool loop_simple = false;
+    int loop_edges = 0;
+    std::uint32_t loop_start = 0;
+    for (std::size_t seed = 0; seed < boundary.size(); ++seed) {
+        if (consumed[seed] != 0) {
+            continue;
+        }
+        loop.clear();
+        loop_owners.clear();
+        loop_closed = false;
+        loop_valid = true;
+        loop_simple = true;
+        loop_edges = 0;
+        loop_start = boundary[seed].a;
+        std::uint32_t current = boundary[seed].a;
+        std::size_t current_edge = seed;
+        std::vector<std::uint8_t> local_consumed(boundary.size(), 0);
+        do {
+            local_consumed[current_edge] = 1;
+            loop.push_back(current);
+            loop_owners.push_back(boundary[current_edge].owner);
+            ++loop_edges;
+            current = boundary[current_edge].b;
+            if (current == loop_start) {
+                loop_closed = true;
+                break;
+            }
+            // Find the unique outgoing boundary edge from `current` not yet
+            // consumed by this walk.
+            std::size_t next_edge = std::numeric_limits<std::size_t>::max();
+            std::uint32_t fan_out = 0;
+            for (std::size_t e = 0; e < boundary.size(); ++e) {
+                if (local_consumed[e] != 0 || consumed[e] != 0) {
+                    continue;
+                }
+                if (boundary[e].a == current) {
+                    ++fan_out;
+                    next_edge = e;
+                }
+            }
+            if (fan_out != 1) {
+                loop_valid = false;
+                break;
+            }
+            if (std::find(loop.begin(), loop.end(),
+                          static_cast<std::uint32_t>(current)) != loop.end()) {
+                loop_simple = false;
+                break;
+            }
+            current_edge = next_edge;
+        } while (loop_edges <= edge_budget);
+
+        if (!loop_closed || !loop_valid || !loop_simple || loop_edges > edge_budget ||
+            loop_edges < 3) {
+            continue;
+        }
+        for (std::size_t e = 0; e < boundary.size(); ++e) {
+            if (local_consumed[e] != 0) {
+                consumed[e] = 1;
+            }
+        }
+
+        // Centroid fan: triangles (loop[i], loop[i+1], centroid) keep the
+        // loop winding; the centroid is the vertex average, appended once
+        // and reused across the loop. Interior-hole gate: the loop normal
+        // (newell, CCW around the interior) must agree with the owners'
+        // face normals - the outer sheet silhouette walks against them.
+        Vector3d centroid = Vector3d::Zero();
+        for (const std::uint32_t vi : loop) {
+            centroid += mesh.vertices()[vi].position.cast<double>();
+        }
+        centroid /= static_cast<double>(loop.size());
+        const Vector3d loop_normal = [&]() {
+            Vector3d n = Vector3d::Zero();
+            for (std::size_t i = 0; i < loop.size(); ++i) {
+                const Vector3d p0 = mesh.vertices()[loop[i]].position.cast<double>();
+                const Vector3d p1 =
+                    mesh.vertices()[loop[(i + 1) % loop.size()]].position.cast<double>();
+                n += p0.cross(p1);
+            }
+            return n;
+        }();
+        if (loop_normal.norm() <= std::numeric_limits<double>::epsilon()) {
+            continue;  // degenerate loop (collinear boundary), not fillable
+        }
+        Vector3d owner_sum = Vector3d::Zero();
+        for (const std::uint32_t t : loop_owners) {
+            const Vector3d a = mesh.vertices()[mesh.indices()[static_cast<std::size_t>(t) * 3 + 0]]
+                                   .position.cast<double>();
+            const Vector3d b = mesh.vertices()[mesh.indices()[static_cast<std::size_t>(t) * 3 + 1]]
+                                   .position.cast<double>();
+            const Vector3d c = mesh.vertices()[mesh.indices()[static_cast<std::size_t>(t) * 3 + 2]]
+                                   .position.cast<double>();
+            owner_sum += (b - a).cross(c - a);
+        }
+        if (loop_normal.dot(owner_sum) >= 0.0) {
+            // dot >= 0: sheet silhouette (or folded sheet) - stays open.
+            // dot < 0: interior hole - owners run clockwise around the
+            // missing region; fill it below.
+            continue;
+        }
+
+        const std::uint32_t apex = static_cast<std::uint32_t>(mesh.vertex_count());
+        geometry::MeshVertex apex_vertex;
+        apex_vertex.position = centroid.cast<float>();
+        mesh.add_vertex(apex_vertex);
+        const bool has_uvs = mesh.has_uvs();
+        if (has_uvs) {
+            mesh.add_uv(0.0f, 0.0f);
+        }
+        for (std::size_t i = 0; i < loop.size(); ++i) {
+            const std::uint32_t a = loop[i];
+            const std::uint32_t b = loop[(i + 1) % loop.size()];
+            // Reversed winding: the clockwise hole walk becomes a
+            // counter-clockwise surface-consistent patch.
+            mesh.add_triangle(b, a, apex);
+            ++stats.hole_triangles_added;
+        }
+    }
+}
+
+// ---- Step 5: masked Laplacian smoothing ----
 
 void laplacian_smooth(const MeshCleanupConfig& config, geometry::Mesh& mesh,
                       MeshCleanupStats& stats) {
@@ -906,6 +1106,9 @@ Result<MeshCleanupStats, Error> MeshCleanup::apply(const MeshCleanupConfig& conf
     }
     if (config.fins_enabled) {
         drop_fin_triangles(config, mesh, stats);
+    }
+    if (config.holes_enabled) {
+        fill_small_holes(config, mesh, stats);
     }
     if (config.smoothing_enabled && config.smoothing_iterations > 0) {
         laplacian_smooth(config, mesh, stats);

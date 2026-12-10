@@ -17,7 +17,11 @@
 //      their chains (iterative re-test); drop two-sided zero-thickness
 //      shells: triangle pairs sharing an edge (opposite winding) with local
 //      thickness below min_shell_thickness.
-//   4. Laplacian smoothing: `smoothing_iterations` passes over the noise
+//   4. small-hole fill: boundary edges (one adjacent triangle) are chained
+//      into closed loops; loops with at most max_hole_boundary_edges edges
+//      are triangulated with an ear-clipping fan around the loop centroid
+//      (no new vertices added, winding follows the loop).
+//   5. Laplacian smoothing: `smoothing_iterations` passes over the noise
 //      mask only - the dihedral angle between adjacent face normals above
 //      max_dihedral_deg pins the vertex (sharp edges never move).
 //
@@ -54,7 +58,10 @@ struct MeshCleanupConfig {
     double max_aspect_ratio = 20.0;
     bool shells_enabled = false;
     double min_shell_thickness = 0.002;  // 2 mm
-    // 4. Laplacian smoothing (masked by the dihedral angle).
+    // 4. small-hole fill (boundary loops under the edge budget).
+    bool holes_enabled = false;
+    int max_hole_boundary_edges = 64;
+    // 5. Laplacian smoothing (masked by the dihedral angle).
     bool smoothing_enabled = false;
     int smoothing_iterations = 2;
     double max_dihedral_deg = 60.0;
@@ -66,12 +73,13 @@ struct MeshCleanupStats {
     std::uint32_t outlier_vertices_dropped = 0;
     std::uint32_t fin_triangles_dropped = 0;
     std::uint32_t shell_triangles_dropped = 0;
+    std::uint32_t hole_triangles_added = 0;
     std::uint32_t smoothed_vertices = 0;
 
     [[nodiscard]] bool any() const noexcept {
         return components_dropped != 0 || outlier_vertices_dropped != 0 ||
                fin_triangles_dropped != 0 || shell_triangles_dropped != 0 ||
-               smoothed_vertices != 0;
+               hole_triangles_added != 0 || smoothed_vertices != 0;
     }
 };
 
@@ -80,9 +88,10 @@ public:
     MeshCleanup() = delete;
 
     // Applies every enabled step in fixed order: components -> outliers ->
-    // shells -> fins -> smoothing. Never fails on valid meshes; all-flags-
-    // off returns the mesh untouched (same bytes). InvalidArgument when the
-    // mesh is internally inconsistent (indices out of range).
+    // shells -> fins -> small-hole fill -> smoothing. Never fails on valid
+    // meshes; all-flags-off returns the mesh untouched (same bytes).
+    // InvalidArgument when the mesh is internally inconsistent (indices out
+    // of range).
     [[nodiscard]] static Result<MeshCleanupStats, Error> apply(
         const MeshCleanupConfig& config, geometry::Mesh& mesh);
 };

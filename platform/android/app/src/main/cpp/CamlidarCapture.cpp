@@ -272,6 +272,11 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.cleanup.max_aspect_ratio = 20.0;
     options.cleanup.shells_enabled = true;
     options.cleanup.min_shell_thickness = 0.002;
+    // Small-hole fill: TSDF voxel drops leave a lattice of sub-decimeter
+    // boundary loops; 64 edges caps a patch at ~0.5 m perimeter before the
+    // centroid fan degenerates.
+    options.cleanup.holes_enabled = true;
+    options.cleanup.max_hole_boundary_edges = 64;
     options.cleanup.smoothing_enabled = true;
     options.cleanup.smoothing_iterations = 2;
     options.cleanup.max_dihedral_deg = 60.0;
