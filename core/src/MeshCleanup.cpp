@@ -1006,6 +1006,12 @@ void fill_small_holes(const MeshCleanupConfig& config, geometry::Mesh& mesh,
         const std::uint32_t apex = static_cast<std::uint32_t>(mesh.vertex_count());
         geometry::MeshVertex apex_vertex;
         apex_vertex.position = centroid.cast<float>();
+        // The fan shades by vertex normals (JNI live path and both GLES
+        // viewers call normalize on a_normal); a default-constructed apex
+        // carries a zero normal and renders as a black blob. Orient it with
+        // the surrounding surface: the gate above guarantees owner_sum runs
+        // against the clockwise loop, i.e. along the patch normal.
+        apex_vertex.normal = owner_sum.normalized().cast<float>();
         mesh.add_vertex(apex_vertex);
         const bool has_uvs = mesh.has_uvs();
         if (has_uvs) {

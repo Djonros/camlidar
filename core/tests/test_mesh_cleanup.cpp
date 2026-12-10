@@ -363,6 +363,15 @@ TEST_CASE("holes: small square hole fills with centroid fan, winding consistent"
         const Eigen::Vector3f n = (b - a).cross(c - a);
         CHECK(n.z() > 0.0f);
     }
+
+    // Regression (v0.1.26): the fan apex used to carry a zero normal
+    // (default MeshVertex) and every patched hole rendered as a black blob
+    // under the viewers' normalize(v_normal) shading. The apex must now
+    // inherit the surface orientation; here it is +z like the neighbors.
+    const MeshVertex& apex_vertex = mesh.vertices()[8];
+    CHECK(apex_vertex.normal.x() == doctest::Approx(0.0f));
+    CHECK(apex_vertex.normal.y() == doctest::Approx(0.0f));
+    CHECK(apex_vertex.normal.z() == doctest::Approx(1.0f));
 }
 
 TEST_CASE("holes: large loop over the edge budget stays open") {
