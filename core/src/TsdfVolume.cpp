@@ -96,6 +96,11 @@ const std::uint16_t* TsdfVolume::block_weight(std::uint64_t key) const noexcept 
     return it != block_index_.end() ? blocks_[it->second].weight.data() : nullptr;
 }
 
+const std::uint16_t* TsdfVolume::block_obs(std::uint64_t key) const noexcept {
+    const auto it = block_index_.find(key);
+    return it != block_index_.end() ? blocks_[it->second].obs.data() : nullptr;
+}
+
 Result<void, Error> TsdfVolume::set_voxel(std::int32_t gx, std::int32_t gy,
                                           std::int32_t gz, float sdf,
                                           std::uint16_t weight) noexcept {
@@ -112,6 +117,7 @@ Result<void, Error> TsdfVolume::set_voxel(std::int32_t gx, std::int32_t gy,
         Block& fresh = blocks_.back();
         fresh.sdf.fill(kUnobservedSdf);
         fresh.weight.fill(0);
+        fresh.obs.fill(0);
         it = block_index_.emplace(key, blocks_.size() - 1).first;
     }
     Block& block = blocks_[it->second];
@@ -120,12 +126,18 @@ Result<void, Error> TsdfVolume::set_voxel(std::int32_t gx, std::int32_t gy,
                             static_cast<std::size_t>(gx & 15);
     block.sdf[idx] = sdf;
     block.weight[idx] = weight;
+    if (weight != 0) {
+        block.obs[idx] = 1;
+    } else if (block.obs[idx] != 0) {
+        block.obs[idx] = 0;
+    }
     return {};
 }
 
 Result<void, Error> TsdfVolume::set_voxel_serialized(std::uint64_t key,
                                                      std::uint32_t in_block, float sdf,
-                                                     std::uint16_t weight) noexcept {
+                                                     std::uint16_t weight,
+                                                     std::uint16_t obs) noexcept {
     const std::array<std::int32_t, 3> origin = unpack_block_key(key);
     const std::uint64_t check = pack_block_key(origin[0], origin[1], origin[2]);
     if (check != key || in_block >= kBlockVoxels) {
@@ -140,11 +152,13 @@ Result<void, Error> TsdfVolume::set_voxel_serialized(std::uint64_t key,
         Block& fresh = blocks_.back();
         fresh.sdf.fill(kUnobservedSdf);
         fresh.weight.fill(0);
+        fresh.obs.fill(0);
         it = block_index_.emplace(key, blocks_.size() - 1).first;
     }
     Block& block = blocks_[it->second];
     block.sdf[in_block] = sdf;
     block.weight[in_block] = weight;
+    block.obs[in_block] = weight != 0 ? obs : 0;
     return {};
 }
 
@@ -369,10 +383,18 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                     Block& fresh = blocks_.back();
                     fresh.sdf.fill(kUnobservedSdf);
                     fresh.weight.fill(0);
+                    fresh.obs.fill(0);
                     it = block_index_.emplace(key, blocks_.size() - 1).first;
                 }
                 float& sdf_v = blocks_[it->second].sdf[idx];
                 std::uint16_t& w_v = blocks_[it->second].weight[idx];
+                std::uint16_t& obs_v = blocks_[it->second].obs[idx];
+                // Observation count first: this ray DID see the voxel this
+                // frame, independent of what the blend below does with the
+                // confidence weight.
+                if (obs_v != TsdfVolume::kMaxObs) {
+                    ++obs_v;
+                }
                 const std::uint32_t w_old = w_v;
                 if (w_old == 0) {
                     sdf_v = static_cast<float>(sdf_raw);

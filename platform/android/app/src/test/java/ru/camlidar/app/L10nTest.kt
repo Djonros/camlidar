@@ -56,6 +56,18 @@ class L10nTest {
         assertTrue(ru.scanStatsLine.isNotBlank())
         assertEquals(4, en.scanStatsLine.split("%s").size - 1)
         assertEquals(4, ru.scanStatsLine.split("%s").size - 1)
+        assertTrue(en.scanGateLine.isNotBlank())
+        assertTrue(ru.scanGateLine.isNotBlank())
+        assertEquals(2, en.scanGateLine.split("%s").size - 1)
+        assertEquals(2, ru.scanGateLine.split("%s").size - 1)
+        assertEquals(
+            "gated by noise filter: 120\u2030 (≈12.0%)",
+            L10n.sub2(en.scanGateLine, "120", "12.0"),
+        )
+        assertEquals(
+            "снято шумовым фильтром: 120‰ (≈12,0%)",
+            L10n.sub2(ru.scanGateLine, "120", "12,0"),
+        )
         assertTrue(en.scanExportNeedsLicense.contains("license"))
         assertTrue(ru.scanExportNeedsLicense.contains("лиценз"))
         assertEquals(

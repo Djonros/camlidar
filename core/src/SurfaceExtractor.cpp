@@ -44,6 +44,11 @@ constexpr std::int32_t kTetEdges[6][2] = {
 //   1 corner inside: one triangle over the 3 edges from that corner.
 //   2 corners inside: one quad over the 4 boundary edges, split by the
 //     (first edge, last edge) diagonal into two triangles.
+// Case 7 (corners 0,1,2 inside, 3 free) and case 14 (corners 1,2,3 inside,
+// 0 free) are complements and share the cut-edge set {2,4,5}; the table
+// must NOT contain edges between two inside corners (t = -inf) or two
+// free corners (t = +inf) - the interpolation guard would place such
+// vertices at edge midpoints, one full voxel behind the true surface.
 constexpr std::int32_t kCaseTris[16][2][3] = {
     {{-1, -1, -1}, {-1, -1, -1}},            // 0: empty
     {{0, 1, 2}, {-1, -1, -1}},               // 1: corner 0
@@ -52,14 +57,14 @@ constexpr std::int32_t kCaseTris[16][2][3] = {
     {{1, 3, 5}, {-1, -1, -1}},               // 4: corner 2
     {{0, 2, 5}, {0, 5, 3}},                  // 5: corners 0,2
     {{0, 1, 5}, {0, 5, 4}},                  // 6: corners 1,2
-    {{0, 1, 2}, {-1, -1, -1}},               // 7: corners 1,2,3 in
+    {{2, 4, 5}, {-1, -1, -1}},               // 7: corners 0,1,2 in
     {{2, 4, 5}, {-1, -1, -1}},               // 8: corner 3
     {{0, 1, 5}, {0, 5, 4}},                  // 9: corners 0,3
     {{0, 2, 5}, {0, 5, 3}},                  // 10: corners 1,3
     {{1, 3, 5}, {-1, -1, -1}},               // 11: corners 0,1,3 in
     {{1, 2, 4}, {1, 4, 3}},                  // 12: corners 2,3
     {{0, 3, 4}, {-1, -1, -1}},               // 13: corners 0,2,3 in
-    {{2, 4, 5}, {-1, -1, -1}},               // 14: corners 0,1,2 in
+    {{0, 1, 2}, {-1, -1, -1}},               // 14: corners 1,2,3 in
     {{-1, -1, -1}, {-1, -1, -1}},            // 15: full
 };
 
@@ -89,6 +94,7 @@ struct VoxelReader {
     std::uint64_t key = 0;
     const float* sdf = nullptr;
     const std::uint16_t* weight = nullptr;
+    const std::uint16_t* obs = nullptr;
     bool valid = false;
 
     bool load(std::int32_t gx, std::int32_t gy, std::int32_t gz) noexcept {
@@ -98,19 +104,28 @@ struct VoxelReader {
         }
         sdf = volume.block_sdf(k);
         weight = volume.block_weight(k);
+        obs = volume.block_obs(k);
         key = k;
-        valid = sdf != nullptr;
+        valid = sdf != nullptr && weight != nullptr && obs != nullptr;
         return valid;
     }
 };
 
 }  // namespace
 
-Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume) noexcept {
+Result<geometry::Mesh, Error> SurfaceExtractor::extract(
+    const TsdfVolume& volume, const SurfaceExtractorConfig& config,
+    SurfaceExtractorStats* stats) noexcept {
     if (volume.block_count() == 0) {
         return make_unexpected(Error{CoreError::InvalidArgument, 0});
     }
     const double voxel = volume.voxel_size();
+    // Gate floor: 1 = no gate (any observed voxel meshes).
+    const std::uint32_t min_obs =
+        config.min_observation_count == 0 ? 1 : config.min_observation_count;
+    SurfaceExtractorStats local_stats;
+    SurfaceExtractorStats& cell_stats = stats != nullptr ? *stats : local_stats;
+    cell_stats = SurfaceExtractorStats{};
 
     geometry::Mesh mesh;
     std::unordered_map<std::uint64_t, std::uint32_t> edge_vertices;
@@ -168,13 +183,13 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
             t = 1.0;
         }
         const double px =
-            static_cast<double>(gx + kCornerOffset[p0][0]) * voxel +
+            (static_cast<double>(gx + kCornerOffset[p0][0]) + 0.5) * voxel +
             t * static_cast<double>(kCornerOffset[p1][0] - kCornerOffset[p0][0]) * voxel;
         const double py =
-            static_cast<double>(gy + kCornerOffset[p0][1]) * voxel +
+            (static_cast<double>(gy + kCornerOffset[p0][1]) + 0.5) * voxel +
             t * static_cast<double>(kCornerOffset[p1][1] - kCornerOffset[p0][1]) * voxel;
         const double pz =
-            static_cast<double>(gz + kCornerOffset[p0][2]) * voxel +
+            (static_cast<double>(gz + kCornerOffset[p0][2]) + 0.5) * voxel +
             t * static_cast<double>(kCornerOffset[p1][2] - kCornerOffset[p0][2]) * voxel;
 
         const auto idx = static_cast<std::uint32_t>(mesh.vertex_count());
@@ -206,13 +221,21 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                     const std::int32_t gz = oz + static_cast<std::int32_t>(lz);
 
                     // Gather the 8 cube corners; any unobserved corner
-                    // (unallocated block, weight 0, or weight below the
-                    // periphery gate) skips the cell. Weak voxels sit at
-                    // the truncation-band edge, where a single noisy
-                    // integration lands - keeping them laces the surface
-                    // with thin holes ("camouflage net"). 25/255 = a voxel
-                    // within ~90% of the band saw at least one
-                    // near-surface observation.
+                    // (unallocated block or weight 0) or a corner seen by
+                    // fewer than min_observation_count integrating rays
+                    // skips the cell. The count is the real observation
+                    // number: a single noisy integration can carry a large
+                    // band-edge weight share, so gating on weight laced
+                    // the surface with thin holes ("camouflage net") while
+                    // single-frame noise minted phantom sheets.
+                    // Gather the 8 cube corners; any unobserved corner
+                    // (unallocated block or weight 0) or a corner seen by
+                    // fewer than min_observation_count integrating rays
+                    // skips the cell. The count is the real observation
+                    // number: a single noisy integration can carry a large
+                    // band-edge weight share, so gating on weight laced
+                    // the surface with thin holes ("camouflage net") while
+                    // single-frame noise minted phantom sheets.
                     double cv[8];
                     bool observed = true;
                     for (std::int32_t corner = 0; corner < 8; ++corner) {
@@ -227,7 +250,7 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                             (static_cast<std::size_t>(cz & 15) << 8) |
                             (static_cast<std::size_t>(cy & 15) << 4) |
                             static_cast<std::size_t>(cx & 15);
-                        if (reader.weight[idx] < 25) {
+                        if (reader.weight[idx] == 0) {
                             observed = false;
                             break;
                         }
@@ -236,6 +259,32 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                     if (!observed) {
                         continue;
                     }
+                    ++cell_stats.observed_cells;
+                    // Observation gate: every corner needs min_obs rays.
+                    bool gated = false;
+                    for (std::int32_t corner = 0; corner < 8 && !gated; ++corner) {
+                        const std::int32_t cx = gx + kCornerOffset[corner][0];
+                        const std::int32_t cy = gy + kCornerOffset[corner][1];
+                        const std::int32_t cz = gz + kCornerOffset[corner][2];
+                        // Re-load: corners can cross a block boundary (the
+                        // +1 corner of an edge cell lives in the neighbour).
+                        if (!reader.load(cx, cy, cz)) {
+                            gated = true;
+                            break;
+                        }
+                        const std::size_t idx =
+                            (static_cast<std::size_t>(cz & 15) << 8) |
+                            (static_cast<std::size_t>(cy & 15) << 4) |
+                            static_cast<std::size_t>(cx & 15);
+                        if (reader.obs[idx] < static_cast<std::uint16_t>(min_obs)) {
+                            gated = true;
+                        }
+                    }
+                    if (gated) {
+                        ++cell_stats.gate_suppressed_cells;
+                        continue;
+                    }
+                    ++cell_stats.meshed_cells;
 
                     for (const auto& tet : kTets) {
                         const bool inside[4] = {
@@ -297,14 +346,14 @@ Result<geometry::Mesh, Error> SurfaceExtractor::extract(const TsdfVolume& volume
                                                     static_cast<double>(vc.z()));
                             Eigen::Vector3d n = (b - a).cross(c - a);
                             const double fx =
-                                static_cast<double>(gx + kCornerOffset[free_corner][0]) *
-                                voxel;
+                                (static_cast<double>(gx + kCornerOffset[free_corner][0]) +
+                                 0.5) * voxel;
                             const double fy =
-                                static_cast<double>(gy + kCornerOffset[free_corner][1]) *
-                                voxel;
+                                (static_cast<double>(gy + kCornerOffset[free_corner][1]) +
+                                 0.5) * voxel;
                             const double fz =
-                                static_cast<double>(gz + kCornerOffset[free_corner][2]) *
-                                voxel;
+                                (static_cast<double>(gz + kCornerOffset[free_corner][2]) +
+                                 0.5) * voxel;
                             const Eigen::Vector3d to_free =
                                 Eigen::Vector3d(fx, fy, fz) - (a + b + c) / 3.0;
                             const bool flipped = n.dot(to_free) < 0.0;

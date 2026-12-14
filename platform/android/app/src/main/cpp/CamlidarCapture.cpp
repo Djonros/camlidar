@@ -281,6 +281,11 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     // accuracy from multi-view averaging. Fits the memory budget: a full
     // 1 m^3 scan sphere is ~2M observed voxels (~12 MB sdf+weight).
     options.voxel_size = 0.008f;
+    // Extraction gate: a surface cell meshes only after 8 integrating rays
+    // observed every corner (RC2). Replaces the old weight>=25 peripheral
+    // gate: the observation count is the real number of measurements, not
+    // a confidence proxy.
+    options.min_observation_count = 8;
     // F2.9 cleanup, every step on for the live build. The components step
     // keeps the mesh piece holding the scan sphere center; outliers drop
     // vertices 2 sigma past the mean neighbour distance; fins/shells remove
@@ -350,9 +355,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
         camlidar::memory::global_memory_budget().budget_bytes();
     if (budget > 0) {
         // Map the byte budget to TSDF blocks: one block = 4096 voxels of
-        // (4 B sdf + 2 B weight) = 24 KiB, plus ~50% meshing scratch.
+        // (4 B sdf + 2 B weight + 2 B obs) = 32 KiB, plus ~50% meshing
+        // scratch.
         const std::uint64_t bytes_per_block =
-            static_cast<std::uint64_t>(kTsdfBlockVoxels) * 6 * 3 / 2;
+            static_cast<std::uint64_t>(kTsdfBlockVoxels) * 8 * 3 / 2;
         g_max_cloud_points =
             static_cast<std::size_t>(budget / bytes_per_block);
     }
@@ -463,20 +469,29 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     return ok();
 }
 
-// [frames_fused, point_count, triangle_count] or null before scanStart.
+// [frames_fused, point_count, triangle_count, gate share permille] or null
+// before scanStart. Gate share = surface cells the RC2 observation gate
+// suppressed, permille of all observed cells (the meshing candidate set).
 JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     if (g_fusion == nullptr) {
         return nullptr;
     }
-    const jlong stats[3] = {
+    const auto& gate = g_fusion->last_gate_stats();
+    const jlong gate_permille =
+        gate.observed_cells != 0
+            ? static_cast<jlong>(gate.gate_suppressed_cells * 1000 /
+                                 gate.observed_cells)
+            : 0;
+    const jlong stats[4] = {
         static_cast<jlong>(g_fusion->frames_fused()),
         static_cast<jlong>(g_fusion->point_count()),
         static_cast<jlong>(g_fusion->triangle_count()),
+        gate_permille,
     };
-    jlongArray out = env->NewLongArray(3);
-    env->SetLongArrayRegion(out, 0, 3, stats);
+    jlongArray out = env->NewLongArray(4);
+    env->SetLongArrayRegion(out, 0, 4, stats);
     return out;
 }
 

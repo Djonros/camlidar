@@ -60,6 +60,11 @@ struct FusionOptions {
     // TSDF voxel size in meters. 8 mm default; the platform raises it on
     // low-RAM devices (smaller volume, coarser mesh).
     float voxel_size = 0.008f;
+    // Extraction gate (SurfaceExtractorConfig): a cell corner meshes only
+    // after this many integrating rays observed it. 1 = the historical
+    // behavior; the platform sets 8 so single-frame noise cannot mint a
+    // surface.
+    std::uint32_t min_observation_count = 1;
 };
 
 class FusionStage final : public pipeline::IPipelineStage {
@@ -125,6 +130,14 @@ public:
     // All-cleanup-off keeps extraction output byte-identical.
     [[nodiscard]] Result<geometry::Mesh, Error> build_mesh();
 
+    // Gate counters of the last extraction (0 until the first successful
+    // extraction): observed_cells = all observed cells, gate_suppressed_cells
+    // = the share min_observation_count removed. Platform diagnostics only;
+    // the observation gate share = suppressed / observed.
+    [[nodiscard]] const SurfaceExtractorStats& last_gate_stats() const noexcept {
+        return gate_stats_;
+    }
+
     // ---- Legacy accessors (v0.1.17 API surface) ----
     // Backed by the last extraction; lazily rebuilt when the volume changed
     // (frames_fused moved since the last build). Returns the extraction
@@ -166,6 +179,7 @@ private:
     std::uint32_t extracted_for_frames_ = 0;
     bool extracted_valid_ = false;
     geometry::Mesh extracted_mesh_;
+    SurfaceExtractorStats gate_stats_{};
     std::vector<double> points_;
     std::vector<double> normals_;
     std::vector<std::uint32_t> triangles_;

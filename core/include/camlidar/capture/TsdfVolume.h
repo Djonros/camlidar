@@ -19,6 +19,12 @@
 //   - SDF truncation mu = truncation_distance (32 mm = 4 voxels). Weights
 //     saturate at kMaxWeight (uint16) so a stationary camera cannot
 //     overflow.
+//   - Observation count: every integrating ray bumps the per-voxel u16
+//     n_obs counter (one ray per frame per voxel, independent of the
+//     blend weight), so "seen by N frames" stays readable after the
+//     weight saturates. SurfaceExtractor gates cells on n_obs instead of
+//     a weight threshold: the count is the real number of observations,
+//     not a confidence proxy.
 //
 // Sign convention: sdf < 0 = free space (toward the camera), sdf > 0 =
 // behind the surface, sdf = 0 = the surface. Truncated to [-mu, +mu].
@@ -65,6 +71,9 @@ public:
                                                   TsdfConfig::kBlockDim;
     // Weight saturation (uint16): ~64 full-weight integrations.
     static constexpr std::uint16_t kMaxWeight = 4095;
+    // Per-voxel observation counter saturation (uint16): 65535 frames on
+    // one voxel is beyond any real scan length.
+    static constexpr std::uint16_t kMaxObs = 65535;
 
     explicit TsdfVolume(TsdfConfig config = {}) noexcept;
 
@@ -98,10 +107,12 @@ public:
     // sorted_block_keys().
     [[nodiscard]] const float* block_sdf(std::uint64_t key) const noexcept;
     [[nodiscard]] const std::uint16_t* block_weight(std::uint64_t key) const noexcept;
+    [[nodiscard]] const std::uint16_t* block_obs(std::uint64_t key) const noexcept;
 
     // Direct voxel write (tests, offline tools): sets one voxel's sdf and
     // weight, allocating the containing block on demand (OutOfMemory past
-    // the block cap).
+    // the block cap). n_obs of the touched voxel becomes 1 (one synthetic
+    // observation), weight>0 entries only.
     [[nodiscard]] Result<void, Error> set_voxel(std::int32_t gx, std::int32_t gy,
                                                 std::int32_t gz, float sdf,
                                                 std::uint16_t weight) noexcept;
@@ -111,7 +122,7 @@ public:
     // match pack_block_key.
     [[nodiscard]] Result<void, Error> set_voxel_serialized(
         std::uint64_t key, std::uint32_t in_block, float sdf,
-        std::uint16_t weight) noexcept;
+        std::uint16_t weight, std::uint16_t obs) noexcept;
 
     // Packed block key from integer block coordinates.
     [[nodiscard]] static std::uint64_t pack_block_key(std::int32_t bx, std::int32_t by,
@@ -129,6 +140,9 @@ public:
     [[nodiscard]] std::uint16_t* voxel_weight_at(std::int32_t bx, std::int32_t by,
                                                  std::int32_t bz,
                                                  std::uint32_t in_block) noexcept;
+    [[nodiscard]] std::uint16_t* voxel_obs_at(std::int32_t bx, std::int32_t by,
+                                              std::int32_t bz,
+                                              std::uint32_t in_block) noexcept;
 
     [[nodiscard]] const TsdfConfig& config() const noexcept { return config_; }
     [[nodiscard]] double voxel_size() const noexcept { return voxel_size_; }
@@ -142,6 +156,7 @@ private:
     struct Block {
         std::array<float, kBlockVoxels> sdf{};
         std::array<std::uint16_t, kBlockVoxels> weight{};
+        std::array<std::uint16_t, kBlockVoxels> obs{};
     };
 
     TsdfConfig config_;

@@ -59,6 +59,7 @@ class ScanRenderer(
         frames: Long,
         points: Long,
         triangles: Long,
+        gatePermille: Long,
         tracking: Boolean,
         capturing: Boolean,
         rawDepth: Boolean,
@@ -1037,9 +1038,9 @@ class ScanRenderer(
     private fun publishStats(tracking: Boolean, capturing: Boolean) {
         val stats = CamlidarCapture.scanStats()
         if (stats != null) {
-            postStats(stats[0], stats[1], stats[2], tracking, capturing, rawDepthMode)
+            postStats(stats[0], stats[1], stats[2], stats[3], tracking, capturing, rawDepthMode)
         } else {
-            postStats(0, 0, 0, tracking, capturing, rawDepthMode)
+            postStats(0, 0, 0, 0, tracking, capturing, rawDepthMode)
         }
     }
 
@@ -1048,11 +1049,14 @@ class ScanRenderer(
         frames: Long,
         points: Long,
         triangles: Long,
+        gatePermille: Long,
         tracking: Boolean,
         capturing: Boolean,
         rawDepth: Boolean,
     ) {
-        mainHandler.post { onStats(frames, points, triangles, tracking, capturing, rawDepth) }
+        mainHandler.post {
+            onStats(frames, points, triangles, gatePermille, tracking, capturing, rawDepth)
+        }
     }
 
     private fun postCaptureState() {

@@ -62,6 +62,7 @@ fun ScanScreen(
     var frames by remember { mutableStateOf(0L) }
     var points by remember { mutableStateOf(0L) }
     var triangles by remember { mutableStateOf(0L) }
+    var gatePermille by remember { mutableStateOf(0L) }
     var tracking by remember { mutableStateOf(false) }
     var rawDepthMode by remember { mutableStateOf(false) }
     var captureState by remember { mutableStateOf(CaptureState.IDLE) }
@@ -138,10 +139,11 @@ fun ScanScreen(
     val renderer = remember {
         ScanRenderer(
             context = context,
-            onStats = { f, p, t, tr, _, rawDepth ->
+            onStats = { f, p, t, gate, tr, _, rawDepth ->
                 frames = f
                 points = p
                 triangles = t
+                gatePermille = gate
                 tracking = tr
                 rawDepthMode = rawDepth
                 storedFrames = CamlidarCapture.scanFramesStored()
@@ -267,6 +269,15 @@ fun ScanScreen(
                 ),
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (gatePermille > 0) {
+                Text(
+                    text = L10n.sub2(
+                        s.scanGateLine, "$gatePermille",
+                        String.format(java.util.Locale.US, "%.1f", gatePermille / 10.0),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             if (captureState != CaptureState.IDLE) {
                 val radiusLabel = String.format(java.util.Locale.US, "%.2f", volumeRadius)
                 val distLabel = String.format(java.util.Locale.US, "%.2f", volumeDist)

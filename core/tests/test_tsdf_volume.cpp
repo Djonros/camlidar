@@ -11,10 +11,12 @@
 #include <Eigen/Core>
 
 #include "camlidar/capture/FrameCodec.h"
+#include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/SurfaceExtractor.h"
 #include "camlidar/capture/TsdfVolume.h"
 #include "camlidar/capture/VolumeClip.h"
 #include "camlidar/geometry/GeometryTypes.h"
+#include "camlidar/pipeline/IPipelineStage.h"
 
 namespace {
 
@@ -394,4 +396,86 @@ TEST_CASE("surface: sphere shell has correct winding and sane density") {
     }
     REQUIRE(total > 0);
     CHECK(inward > total * 9 / 10);
+}
+
+TEST_CASE("surface: observation gate counts integrating rays, not weight") {
+    // RC2: a cell meshes only when every corner saw >= min_observation_count
+    // integrating rays. The count is the real measurement number; the blend
+    // weight is a confidence proxy and saturates, so it cannot answer
+    // "how many frames saw this voxel".
+    const std::uint32_t w = 32, h = 24;
+    std::vector<float> depth = plane_depth(w, h, 1.0f);
+    const auto header = plane_header(w, h);
+    camlidar::capture::SurfaceExtractorConfig gated;
+    gated.min_observation_count = 8;
+
+    TsdfVolume one(TsdfConfig{});
+    REQUIRE(one.integrate(depth.data(), depth.size(), header, VolumeClip{}).is_ok());
+    // Default config keeps the historical behavior (obs floor 1 = no gate).
+    auto open = SurfaceExtractor::extract(one);
+    REQUIRE(open.is_ok());
+    CHECK(open.value().vertex_count() > 0);
+    // One ray per voxel is below the gate: the candidate set is suppressed.
+    auto blocked = SurfaceExtractor::extract(one, gated);
+    REQUIRE(blocked.is_ok());
+    CHECK(blocked.value().vertex_count() == 0);
+    camlidar::capture::SurfaceExtractorStats stats;
+    auto gated_out = SurfaceExtractor::extract(one, gated, &stats);
+    REQUIRE(gated_out.is_ok());
+    CHECK(stats.observed_cells > 0);
+    CHECK(stats.gate_suppressed_cells == stats.observed_cells);
+    CHECK(stats.meshed_cells == 0);
+
+    // Seven more identical frames: every observed voxel now counts 8 rays
+    // and the same surface extracts again.
+    for (int f = 0; f < 7; ++f) {
+        REQUIRE(one.integrate(depth.data(), depth.size(), header, VolumeClip{}).is_ok());
+    }
+    auto passed = SurfaceExtractor::extract(one, gated, &stats);
+    REQUIRE(passed.is_ok());
+    CHECK(passed.value().vertex_count() > 0);
+    CHECK(stats.meshed_cells == stats.observed_cells);
+    CHECK(stats.gate_suppressed_cells == 0);
+    for (std::size_t i = 0; i < passed.value().vertex_count(); ++i) {
+        CHECK(std::fabs(static_cast<double>(passed.value().vertices()[i].position.z()) - 1.0) <
+              0.04);
+    }
+
+    // set_voxel (offline tools): weight=255 still counts as ONE observation,
+    // so a hand-stamped volume stays gated under n_min = 8.
+    TsdfVolume stamped(TsdfConfig{});
+    REQUIRE(stamped.set_voxel(0, 0, 0, -0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(1, 0, 0, -0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(0, 1, 0, -0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(1, 1, 0, -0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(0, 0, 1, 0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(1, 0, 1, 0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(0, 1, 1, 0.004f, 255).is_ok());
+    REQUIRE(stamped.set_voxel(1, 1, 1, 0.004f, 255).is_ok());
+    auto stamped_open = SurfaceExtractor::extract(stamped);
+    REQUIRE(stamped_open.is_ok());
+    CHECK(stamped_open.value().vertex_count() > 0);
+    auto stamped_gated = SurfaceExtractor::extract(stamped, gated);
+    REQUIRE(stamped_gated.is_ok());
+    CHECK(stamped_gated.value().vertex_count() == 0);
+
+    // FusionStage forwards the gate: 1 frame with n_min = 8 meshes nothing.
+    camlidar::capture::FusionOptions options;
+    options.min_observation_count = 8;
+    camlidar::capture::FusionStage stage(options);
+    camlidar::capture::DepthFrame frame;
+    frame.header = header;
+    frame.depth_meters = depth.data();
+    frame.size_pixels = depth.size();
+    auto bytes = encode_frame_bytes(frame);
+    REQUIRE(bytes.is_ok());
+    REQUIRE(stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    auto stage_mesh = stage.build_mesh();
+    REQUIRE(stage_mesh.is_ok());
+    CHECK(stage_mesh.value().vertex_count() == 0);
+    CHECK(stage.last_gate_stats().gate_suppressed_cells > 0);
 }

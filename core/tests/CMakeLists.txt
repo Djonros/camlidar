@@ -14,6 +14,7 @@ add_executable(camlidar_core_tests
     test_license.cpp
     test_capture_source.cpp
     test_fusion.cpp
+    test_noise_bench.cpp
     test_meshing.cpp
     test_object_mask.cpp
     test_tsdf_volume.cpp

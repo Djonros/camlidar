@@ -15,17 +15,19 @@ namespace capture {
 namespace {
 // On-disk stage state layout (after the runner block):
 //   [0..3]   marker "FST3"
-//   [4..7]   format version (3)
+//   [4..7]   format version (4: v3 + per-voxel obs count; v3 had sdf+weight
+//            only)
 //   [8..11]  frames_fused
 //   [12..19] last_timestamp_ns
 //   [20..27] pending byte count
 //   [28..31] voxel size as float32
 //   [32..35] truncation distance as float32
 //   [36..39] block count
-//   [40..]   pending bytes, then per block: packed key (u64), 4096 float32
-//            sdf, 4096 uint16 weight
+//   [40..43] extraction gate (min_observation_count)
+//   [44..]   pending bytes, then per block: packed key (u64), 4096 float32
+//            sdf, 4096 uint16 weight, 4096 uint16 obs
 constexpr std::array<std::uint8_t, 4> kStateMarker = {'F', 'S', 'T', '3'};
-constexpr std::uint32_t kStateVersion = 3;
+constexpr std::uint32_t kStateVersion = 4;
 constexpr std::size_t kMaxPendingBytes = 64u * 1024u * 1024u;    // sanity bound
 constexpr std::uint32_t kMaxSerializedBlocks = 65536;
 constexpr std::size_t kBlockVoxels = TsdfConfig::kBlockDim * TsdfConfig::kBlockDim *
@@ -224,14 +226,17 @@ Result<void, Error> FusionStage::on_pause(pipeline::CheckpointWriter& writer) {
     const std::uint32_t block_count = static_cast<std::uint32_t>(volume_.block_count());
     auto w7 = writer.write_pod(block_count);
     if (!w7) return w7;
+    auto w8 = writer.write_pod(options_.min_observation_count);
+    if (!w8) return w8;
     if (pending_count != 0) {
-        auto w8 = writer.write_bytes(pending_.data(), pending_.size());
-        if (!w8) return w8;
+        auto w9 = writer.write_bytes(pending_.data(), pending_.size());
+        if (!w9) return w9;
     }
     for (const std::uint64_t key : volume_.sorted_block_keys()) {
         const float* sdf = volume_.block_sdf(key);
         const std::uint16_t* weight = volume_.block_weight(key);
-        if (sdf == nullptr || weight == nullptr) {
+        const std::uint16_t* obs = volume_.block_obs(key);
+        if (sdf == nullptr || weight == nullptr || obs == nullptr) {
             return make_unexpected(Error{CoreError::InvalidArgument, 1});
         }
         auto wk = writer.write_pod(key);
@@ -240,6 +245,8 @@ Result<void, Error> FusionStage::on_pause(pipeline::CheckpointWriter& writer) {
         if (!ws) return ws;
         auto ww = writer.write_bytes(weight, kBlockVoxels * sizeof(std::uint16_t));
         if (!ww) return ww;
+        auto wo = writer.write_bytes(obs, kBlockVoxels * sizeof(std::uint16_t));
+        if (!wo) return wo;
     }
     return {};
 }
@@ -253,6 +260,7 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
     float voxel_size = 0.0f;
     float truncation = 0.0f;
     std::uint32_t block_count = 0;
+    std::uint32_t min_obs = 1;
 
     auto r0 = reader.read_bytes(marker.data(), marker.size());
     if (!r0) return r0;
@@ -270,6 +278,8 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
     if (!r6) return r6;
     auto r7 = reader.read_pod(block_count);
     if (!r7) return r7;
+    auto r7b = reader.read_pod(min_obs);
+    if (!r7b) return r7b;
 
     if (std::memcmp(marker.data(), kStateMarker.data(), marker.size()) != 0) {
         return make_unexpected(Error{CoreError::CheckpointMismatch, 20});
@@ -289,6 +299,7 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
     pending_ = std::move(pending);
     frames_fused_ = frames;
     last_timestamp_ns_ = last_ts;
+    options_.min_observation_count = min_obs == 0 ? 1 : min_obs;
 
     // Restore the volume (config is sanitized by the TsdfVolume constructor)
     // and the blocks, voxel by voxel for weight>0 entries.
@@ -303,10 +314,13 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
         std::array<std::uint16_t, kBlockVoxels> weight{};
         auto rw = reader.read_bytes(weight.data(), kBlockVoxels * sizeof(std::uint16_t));
         if (!rw) return rw;
+        std::array<std::uint16_t, kBlockVoxels> obs{};
+        auto ro = reader.read_bytes(obs.data(), kBlockVoxels * sizeof(std::uint16_t));
+        if (!ro) return ro;
         for (std::size_t v = 0; v < kBlockVoxels; ++v) {
             if (weight[v] != 0) {
                 auto set = volume_.set_voxel_serialized(key, static_cast<std::uint32_t>(v),
-                                                        sdf[v], weight[v]);
+                                                        sdf[v], weight[v], obs[v]);
                 if (!set) {
                     return set;
                 }
@@ -330,7 +344,9 @@ Result<void, Error> FusionStage::on_resume(pipeline::CheckpointReader& reader) {
 
 Result<geometry::Mesh, Error> FusionStage::build_mesh() {
     if (!extracted_valid_) {
-        auto extracted = SurfaceExtractor::extract(volume_);
+        auto extracted = SurfaceExtractor::extract(
+            volume_, SurfaceExtractorConfig{options_.min_observation_count},
+            &gate_stats_);
         if (!extracted) {
             return extracted;
         }
@@ -383,7 +399,9 @@ void FusionStage::refresh_extraction_locked() noexcept {
         !points_.empty() == (extracted_mesh_.vertex_count() != 0)) {
         return;
     }
-    auto extracted = SurfaceExtractor::extract(volume_);
+    auto extracted = SurfaceExtractor::extract(
+        volume_, SurfaceExtractorConfig{options_.min_observation_count},
+        &gate_stats_);
     if (!extracted) {
         // Leave the previous arrays; the caller sees stale/empty data and
         // the next build_mesh() surfaces the error.
