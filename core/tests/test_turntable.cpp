@@ -54,8 +54,10 @@ std::string turntable_checkpoint_path() {
 // A synthetic turntable scene: a tilted plane ("the object") at ~0.5 m in
 // front of a fixed identity camera, rotating around the vertical axis
 // through its own centroid (0, *, 0.5) - the realistic lazy-susan setup
-// where the object centre sits on the rotation axis. The encoded frame
-// keeps the unchanged camera pose, exactly like a real turntable capture.
+// where the object centre sits on the rotation axis. A static background
+// wall at 1.2 m surrounds it (the realistic failure case that used to pin
+// the ICP to zero motion). The encoded frame keeps the unchanged camera
+// pose, exactly like a real turntable capture.
 struct Scene {
     std::uint32_t width = 24;
     std::uint32_t height = 18;
@@ -64,6 +66,10 @@ struct Scene {
     Eigen::Vector3d plane_normal{0.0, 0.25, 1.0};
     // Rotation axis anchor (horizontal centre of the object).
     Eigen::Vector2d axis{0.0, 0.5};
+    // Static background wall depth.
+    double wall_depth = 1.2;
+    // Object disc radius on the plane (10 = whole frame is object).
+    double object_radius = 0.2;
 };
 
 Scene make_scene()
@@ -75,11 +81,12 @@ Scene make_scene()
     return s;
 }
 
-// Depth plane for the object rotated by angle a: forward simulation - the
-// rotated plane has normal R(a) n0 and anchor c + R(a)(p0 - c); each pixel
-// ray intersects it directly. The intersection parameter along the
-// (unnormalized, z-forward) ray is the pinhole depth, matching
-// DepthUnprojector's convention.
+// Depth frame for the object rotated by angle a: pixels whose ray hits the
+// rotating plane disc see the object; everything else sees the static wall.
+// Forward simulation - the rotated plane has normal R(a) n0 and anchor
+// c + R(a)(p0 - c); each pixel ray intersects it directly. The intersection
+// parameter along the (unnormalized, z-forward) ray is the pinhole depth,
+// matching DepthUnprojector's convention.
 std::vector<float> render(const Scene& s, double angle) {
     std::vector<float> depth(static_cast<std::size_t>(s.width) * s.height, 0.0f);
     const Eigen::AngleAxisd rot(angle, Eigen::Vector3d::UnitY());
@@ -99,16 +106,26 @@ std::vector<float> render(const Scene& s, double angle) {
             }
             const double t = n_a.dot(p0_a) / denom;
             if (t <= 0.0) {
+                depth[static_cast<std::size_t>(y) * s.width + x] =
+                    static_cast<float>(s.wall_depth);
                 continue;
             }
-            depth[static_cast<std::size_t>(y) * s.width + x] = static_cast<float>(t);
+            const Eigen::Vector3d hit = t * ray;
+            const Eigen::Vector2d dxz(hit.x() - c.x(), hit.z() - c.z());
+            if (dxz.norm() <= s.object_radius) {
+                depth[static_cast<std::size_t>(y) * s.width + x] = static_cast<float>(t);
+            } else {
+                depth[static_cast<std::size_t>(y) * s.width + x] =
+                    static_cast<float>(s.wall_depth);
+            }
         }
     }
     return depth;
 }
 
 // World-space position observed at pixel (x, y) when the object sits at
-// rotation a (same forward intersection as render()).
+// rotation a (same forward intersection as render(); the pixel must be one
+// that sees the object disc, not the wall).
 Eigen::Vector3d observed_point(const Scene& s, std::uint32_t x, std::uint32_t y, double angle) {
     const Eigen::AngleAxisd rot(angle, Eigen::Vector3d::UnitY());
     const Eigen::Vector3d n_a = rot * s.plane_normal;
@@ -191,7 +208,10 @@ TEST_CASE("disabled stage passes frames through unchanged") {
 }
 
 TEST_CASE("first frame emits and seeds the pivot") {
-    const Scene s = make_scene();
+    Scene s = make_scene();
+    // Whole-frame object: the first frame has no gate reference, so every
+    // sample counts as foreground and the pivot is the scene centroid.
+    s.object_radius = 10.0;
     TurntableConfig config;
     config.enabled = true;
     TurntableStage stage(config);
@@ -214,6 +234,13 @@ TEST_CASE("rotation is measured and the virtual pose keeps the object fixed") {
     config.max_step_rad = 15.0 * kPi / 180.0;
     config.max_skip_frames = 0;  // gate purely by angle
     config.max_corr_m = 0.15;    // 10 deg at 0.5 m moves points ~0.087 m
+    // Fast synthetic gate: the depth reference refreshes every frame, so
+    // the 2 deg per-frame object motion (7 mm at the 0.2 m disc radius)
+    // clears the 5 mm foreground threshold while the wall cancels exactly.
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.fg_depth_min_m = 0.003;
+    config.target_samples = 64;
     TurntableStage stage(config);
 
     const int kSteps = 6;
@@ -229,10 +256,9 @@ TEST_CASE("rotation is measured and the virtual pose keeps the object fixed") {
         poses.push_back(last_pose(stage.output(), s.width, s.height));
         static_cast<void>(stage.take_output());
     }
-    // The measured total angle tracks the physical rotation; the residual
-    // gap comes from the pivot offset (the stage pivots at the visible
-    // centroid, which sits ~5 cm in front of the true axis on the tilted
-    // plane) and is first-order in the angle.
+    // The measured total angle tracks the physical rotation. The scene now
+    // includes a static wall: only the foreground-gated object samples
+    // drive the ICP, which is the v0.1.27 fix under test.
     CHECK(stage.angle_total() == doctest::Approx(-kSteps * kStepAngle).epsilon(0.04));
 
     const Eigen::Vector3d w0 = observed_point(s, s.width / 2, s.height / 2, 0.0);
@@ -254,11 +280,43 @@ TEST_CASE("rotation is measured and the virtual pose keeps the object fixed") {
     }
 }
 
+TEST_CASE("static background does not cancel the measured rotation") {
+    // v0.1.27 regression: with the pre-gate ICP the static wall dominated
+    // the matching with zero-motion pairs and the measured angle collapsed
+    // to ~0 (the "carousel does not work" failure). The foreground gate
+    // must recover the full physical rotation against the wall.
+    const Scene s = make_scene();
+    TurntableConfig config;
+    config.enabled = true;
+    config.min_step_rad = 3.0 * kPi / 180.0;
+    config.max_step_rad = 15.0 * kPi / 180.0;
+    config.max_skip_frames = 0;
+    config.max_corr_m = 0.15;
+    config.gate_ref_interval = 3;
+    config.fg_depth_ratio = 0.001;
+    config.fg_depth_min_m = 0.003;
+    config.target_samples = 64;
+    TurntableStage stage(config);
+
+    const int kSteps = 24;
+    const double kStepAngle = 2.0 * kPi / 180.0;
+    for (int i = 0; i < kSteps; ++i) {
+        const auto depth = render(s, kStepAngle * i);
+        feed(stage, encode2(frame_from(s, depth, static_cast<std::uint64_t>(i) * kFrameNs)));
+    }
+    // Emissions happen only on measured foreground steps (48 deg total).
+    CHECK(stage.frames_emitted() >= 2);
+    CHECK(stage.angle_total() == doctest::Approx(-kSteps * kStepAngle).epsilon(0.15));
+}
+
 TEST_CASE("zero rotation never emits past the first frame") {
     const Scene s = make_scene();
     TurntableConfig config;
     config.enabled = true;
     config.max_skip_frames = 0;
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.target_samples = 64;
     TurntableStage stage(config);
     for (int i = 0; i < 4; ++i) {
         const auto depth = render(s, 0.0);
@@ -275,12 +333,16 @@ TEST_CASE("fallback emission after max_skip_frames") {
     config.enabled = true;
     config.min_step_rad = 30.0 * kPi / 180.0;
     config.max_skip_frames = 3;
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.target_samples = 64;
     TurntableStage stage(config);
     for (int i = 0; i < 8; ++i) {
         const auto depth = render(s, 0.0);
         feed(stage, encode2(frame_from(s, depth, static_cast<std::uint64_t>(i) * kFrameNs)));
     }
-    // Emits: frame 0 (seed), frame 3 and frame 6 (fallback every 3 skips).
+    // Emits: frame 0 (seed), frame 3 and frame 6 (fallback every 3 skips;
+    // the empty foreground set keeps the zero step and still emits).
     CHECK(stage.frames_emitted() == 3);
 }
 
@@ -291,6 +353,10 @@ TEST_CASE("over-range step is rejected and a full streak re-keys") {
     config.min_step_rad = 0.5 * kPi / 180.0;
     config.max_step_rad = 2.0 * kPi / 180.0;
     config.max_skip_frames = 0;
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.fg_depth_min_m = 0.003;
+    config.target_samples = 64;
     TurntableStage stage(config);
     const auto depth0 = render(s, 0.0);
     feed(stage, encode2(frame_from(s, depth0, 0)));
@@ -321,6 +387,10 @@ TEST_CASE("composes with FusionStage: virtual poses fuse a static object") {
     config.max_step_rad = 15.0 * kPi / 180.0;
     config.max_skip_frames = 0;
     config.max_corr_m = 0.15;
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.fg_depth_min_m = 0.003;
+    config.target_samples = 64;
     TurntableStage turntable(config);
 
     camlidar::capture::FusionStage fusion(camlidar::capture::FusionOptions{});
@@ -353,6 +423,10 @@ TEST_CASE("pause/resume reproduces the uninterrupted output bit-for-bit") {
     config.min_step_rad = 5.0 * kPi / 180.0;
     config.max_skip_frames = 0;
     config.max_corr_m = 0.15;
+    config.gate_ref_interval = 1;
+    config.fg_depth_ratio = 0.001;
+    config.fg_depth_min_m = 0.003;
+    config.target_samples = 64;
 
     std::vector<std::uint8_t> stream;
     for (int i = 0; i < 6; ++i) {

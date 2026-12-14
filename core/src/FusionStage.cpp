@@ -156,38 +156,42 @@ Result<void, Error> FusionStage::integrate_frame() {
 
     // Rebuild the object mask for THIS frame from the stored 3D seed: the
     // seed reprojects through the frame pose into the frame's own depth
-    // grid, so the mask follows the object as the camera moves. A seed that
-    // lands on an invalid depth pixel (hole / out of frame) integrates
-    // unmasked rather than stalling the scan.
+    // grid. A seed that lands on an invalid depth pixel (hole / out of
+    // frame / behind the camera) SKIPS the frame: integrating unmasked
+    // would dump the whole static background into the object's volume and
+    // swamp the small object.
     std::vector<std::uint8_t> frame_mask;
     const std::uint8_t* mask_ptr = nullptr;
     if (object_seed_.has_value()) {
         const Eigen::Vector4d cam_h = header.value().camera_pose.matrix().inverse() *
                                       Eigen::Vector4d(object_seed_->x(), object_seed_->y(),
                                                       object_seed_->z(), 1.0);
-        if (cam_h.z() > 0.0) {
-            const double sx = cam_h.x() / cam_h.z() * header.value().intrinsics.fx +
-                              header.value().intrinsics.cx;
-            const double sy = cam_h.y() / cam_h.z() * header.value().intrinsics.fy +
-                              header.value().intrinsics.cy;
-            const auto px = static_cast<std::int64_t>(std::floor(sx));
-            const auto py = static_cast<std::int64_t>(std::floor(sy));
-            if (px >= 0 && py >= 0 &&
-                px < static_cast<std::int64_t>(header.value().width) &&
-                py < static_cast<std::int64_t>(header.value().height)) {
-                const std::uint64_t seed_xy =
-                    (static_cast<std::uint64_t>(px) << 16) |
-                    static_cast<std::uint64_t>(py);
-                auto mask = ObjectMaskBuilder::build(depth.data(), pixels,
-                                                     header.value().width,
-                                                     header.value().height, seed_xy,
-                                                     object_mask_config_);
-                if (mask) {
-                    frame_mask = std::move(mask.value().pixels);
-                    mask_ptr = frame_mask.data();
-                }
-            }
+        if (cam_h.z() <= 0.0) {
+            return {};
         }
+        const double sx = cam_h.x() / cam_h.z() * header.value().intrinsics.fx +
+                          header.value().intrinsics.cx;
+        const double sy = cam_h.y() / cam_h.z() * header.value().intrinsics.fy +
+                          header.value().intrinsics.cy;
+        const auto px = static_cast<std::int64_t>(std::floor(sx));
+        const auto py = static_cast<std::int64_t>(std::floor(sy));
+        if (px < 0 || py < 0 ||
+            px >= static_cast<std::int64_t>(header.value().width) ||
+            py >= static_cast<std::int64_t>(header.value().height)) {
+            return {};
+        }
+        const std::uint64_t seed_xy =
+            (static_cast<std::uint64_t>(px) << 16) |
+            static_cast<std::uint64_t>(py);
+        auto mask = ObjectMaskBuilder::build(depth.data(), pixels,
+                                             header.value().width,
+                                             header.value().height, seed_xy,
+                                             object_mask_config_);
+        if (!mask) {
+            return {};
+        }
+        frame_mask = std::move(mask.value().pixels);
+        mask_ptr = frame_mask.data();
     }
 
     auto integrated = volume_.integrate(depth.data(), pixels, header.value(),

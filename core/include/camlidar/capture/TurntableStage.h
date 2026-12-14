@@ -10,17 +10,29 @@
 // Estimation (per frame, against the last emitted keyframe):
 //   1. Subsample the frame on a stride grid; unproject valid pixels with
 //      the REAL header pose; normals from grid central differences.
-//   2. Match samples to the keyframe samples by nearest neighbour, reject
-//      pairs beyond max_corr_m.
-//   3. Point-to-plane small-motion step around +Y through the pivot
+//   2. Foreground gating: the camera is fixed, so a rotating object is
+//      exactly the set of samples whose depth changed against a
+//      LONG-BASELINE depth reference (updated every kGateRefInterval
+//      frames, ~1 s): even a slow spin accumulates far more than the
+//      depth noise floor there, while the static background stays put.
+//      The ICP itself still runs against the short-baseline emission
+//      keyframe for accuracy. Without the gate the static background
+//      dominates the matching with zero-motion pairs and cancels the
+//      object's rotation.
+//   3. Match FOREGROUND samples to the keyframe samples by nearest
+//      neighbour, reject pairs beyond max_corr_m.
+//   4. Point-to-plane small-motion step around +Y through the pivot
 //      (Tukey weights), three Gauss-Newton iterations on (theta, ux, uz).
-//   4. Emit the frame only when the accumulated object rotation since the
+//   5. Emit the frame only when the accumulated object rotation since the
 //      last emitted frame reaches min_step_rad, or after max_skip_frames
 //      skipped frames; the first measurable frame always emits and seeds
-//      the pivot (horizontal centroid of its samples). A frame whose step
-//      estimate exceeds max_step_rad is dropped; after 10 consecutive
-//      rejections the stage re-keys on the current samples (the object is
-//      treated as static again).
+//      the pivot (horizontal centroid of its FOREGROUND samples). A frame
+//      whose step estimate exceeds max_step_rad is dropped; after 10
+//      consecutive rejections the stage re-keys on the current samples
+//      (the object is treated as static again).
+//   6. The emission keyframe updates on emitted frames; the long-baseline
+//      gate reference updates every kGateRefInterval input frames, so the
+//      gate always sees the object's accumulated motion.
 //
 // Virtual pose: with the measured inverse motion X_k (rotation acc_angle
 // around +Y through the pivot plus residual translation acc_u), the virtual
@@ -32,9 +44,9 @@
 // Disabled: the stage copies input bytes to output unchanged.
 //
 // Pause/resume: stage state marker "TTS1" (config, pivot, accumulated
-// motion, keyframe samples, counters, splitter state, emitted stream);
-// resume in a fresh process reproduces the uninterrupted output
-// bit-for-bit.
+// motion, keyframe samples, gate reference depths, counters, splitter
+// state, emitted stream); resume in a fresh process reproduces the
+// uninterrupted output bit-for-bit.
 
 #include <cstddef>
 #include <cstdint>
@@ -58,10 +70,24 @@ struct TurntableConfig {
     // Single-step estimate beyond this (radians, absolute value) rejects
     // the frame (the estimate is not trusted).
     double max_step_rad = 10.0 * 3.14159265358979323846 / 180.0;
-    // Approximate sample count per frame (stride grid target).
-    std::uint32_t target_samples = 400;
+    // Approximate sample count per frame (stride grid target). Raised in
+    // v0.1.27: a small object (5 cm) on a 400-sample grid yields under ten
+    // samples - too few for the point-to-plane solve.
+    std::uint32_t target_samples = 900;
     // Nearest-neighbour pair rejection distance (meters).
     double max_corr_m = 0.06;
+    // Foreground gate: a sample is object (vs static background) when its
+    // depth neighbourhood moved against the long-baseline reference by at
+    // least this fraction of the median scene depth.
+    double fg_depth_ratio = 0.02;
+    // Foreground gate: minimum absolute depth change (meters). 8 mm sits
+    // above the post-filter static-background noise floor (~3 mm) while a
+    // 5 cm object at 12 deg/s (~2 s reference baseline) moves ~2 cm.
+    double fg_depth_min_m = 0.008;
+    // Foreground gate: refresh the long-baseline depth reference every N
+    // input frames (~2 s at 30 fps; a 6 deg/s spin then accumulates 12 deg
+    // of depth parallax against the reference while the background cancels).
+    std::uint32_t gate_ref_interval = 60;
 };
 
 class TurntableStage final : public pipeline::IPipelineStage {
@@ -112,10 +138,18 @@ private:
     // Estimates the object rotation for the buffered CDF2 frame, emits it
     // with the virtual pose (or drops it).
     [[nodiscard]] Result<void, Error> process_frame();
+    // Builds the per-frame stride-grid samples; sets fg_samples to the
+    // indices of samples whose depth neighbourhood moved against the
+    // keyframe (the rotating object, not the static background).
+    void sample_frame(std::vector<std::size_t>& fg_samples);
     // Point-to-plane SE2 ICP step (theta around +Y through the pivot plus
-    // horizontal translation) against the keyframe samples; false when the
-    // pairs cannot constrain the motion.
-    [[nodiscard]] bool estimate_step(double& theta_out, double& ux_out, double& uz_out);
+    // horizontal translation) against the keyframe samples restricted to
+    // fg_indices; false when the pairs cannot constrain the motion.
+    [[nodiscard]] bool estimate_step(const std::vector<std::size_t>& fg_indices,
+                                     double& theta_out, double& ux_out, double& uz_out);
+    // Median of the valid stride-grid depths (the depth scale for the
+    // foreground gate).
+    [[nodiscard]] double median_valid_depth() const;
 
     static TurntableConfig sanitize(TurntableConfig config) noexcept;
 
@@ -132,6 +166,12 @@ private:
     std::vector<float> depth_scratch_;
     std::vector<double> sample_points_;   // xyz triples
     std::vector<double> sample_normals_;  // xyz triples, same order
+    std::vector<float> sample_depths_;    // per-sample pinhole depth
+    std::vector<float> stride_map_;       // strided depth grid (NaN = no data)
+    // Long-baseline foreground-gate reference: the strided depth grid of a
+    // frame kGateRefInterval frames ago (NaN = no data there yet).
+    std::vector<float> ref_gate_depth_;
+    std::uint32_t gate_frames_ = 0;
     std::vector<double> cur_points_;      // transformed samples per ICP pass
 
     // Keyframe samples (world space, real pose at the last emitted frame).

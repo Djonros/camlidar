@@ -109,10 +109,10 @@ public:
     // the seed reprojects in that frame's depth grid (ObjectMaskBuilder,
     // depth grid = the frame's own grid, no resampling). The mask follows
     // the object as the camera moves; the seed survives until
-    // clear_object_seed() or scanReset. InvalidArgument when the seed is
-    // non-finite. Returns the seed's pixel validity lazily: a frame whose
-    // seed reprojects onto an invalid depth pixel (hole / behind camera)
-    // integrates unmasked rather than stalling the scan.
+    // clear_object_seed() or scanReset. A frame whose seed reprojects onto
+    // an invalid depth pixel (hole / out of frame / behind the camera), or
+    // whose flood fill fails (tap on noise), is SKIPPED: integrating
+    // unmasked would swamp the object's volume with the static background.
     void set_object_seed(const Eigen::Vector3d& seed) noexcept;
     void clear_object_seed() noexcept;
     [[nodiscard]] bool has_object_seed() const noexcept { return object_seed_.has_value(); }

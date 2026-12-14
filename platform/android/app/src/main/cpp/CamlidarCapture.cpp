@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,45 @@ std::vector<std::vector<std::uint8_t>> g_frames;
 std::size_t g_frames_bytes = 0;
 std::uint64_t g_frames_dropped = 0;
 camlidar::capture::VolumeClip g_volume{};
+
+// Object-mode seed (v0.1.19): survives scanReprocess (a fresh FusionStage
+// would otherwise drop it and the replay would fuse the whole background).
+// nullopt = object mode off.
+std::optional<Eigen::Vector3d> g_object_seed;
+
+// Applies the stored object seed (if any) to the fusion stage. Callers
+// hold g_fusion_mutex.
+void apply_object_seed_locked() {
+    if (g_fusion == nullptr) {
+        return;
+    }
+    if (g_object_seed.has_value()) {
+        g_fusion->set_object_seed(*g_object_seed);
+    } else {
+        g_fusion->clear_object_seed();
+    }
+}
+
+// Keeps the F2.9 components step anchored on the scanned object: in object
+// mode the seed is the anchor (the clip sphere center may sit on the
+// background); otherwise the scan sphere center. Callers hold
+// g_fusion_mutex.
+void update_cleanup_center_locked() {
+    auto cleanup = g_options.cleanup;
+    if (g_object_seed.has_value()) {
+        cleanup.center[0] = (*g_object_seed)[0];
+        cleanup.center[1] = (*g_object_seed)[1];
+        cleanup.center[2] = (*g_object_seed)[2];
+    } else {
+        cleanup.center[0] = g_volume.center[0];
+        cleanup.center[1] = g_volume.center[1];
+        cleanup.center[2] = g_volume.center[2];
+    }
+    g_options.cleanup = cleanup;
+    if (g_fusion != nullptr) {
+        g_fusion->set_cleanup(cleanup);
+    }
+}
 
 // Export-editing overlay (crop sphere / recenter / scale) applied by the
 // viewer reads and scanExport; the raw cloud stays untouched. Bumped on
@@ -184,21 +224,6 @@ void update_filter_max_dist_for_pose_locked(
     (void)g_filter->set_max_dist(max_dist);
 }
 
-// Keeps the F2.9 components step anchored on the scan sphere: scanStart
-// seeds the center, scanSetVolume re-centers it when the sphere moves. The
-// live stage reads the config in build_mesh(); scanReprocess reads
-// g_options, so both copies are refreshed here. Callers hold g_fusion_mutex.
-void update_cleanup_center_locked() {
-    auto cleanup = g_options.cleanup;
-    cleanup.center[0] = g_volume.center[0];
-    cleanup.center[1] = g_volume.center[1];
-    cleanup.center[2] = g_volume.center[2];
-    g_options.cleanup = cleanup;
-    if (g_fusion != nullptr) {
-        g_fusion->set_cleanup(cleanup);
-    }
-}
-
 void clear_stored_frames() {
     g_frames.clear();
     g_frames_bytes = 0;
@@ -282,6 +307,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.cleanup.smoothing_iterations = 2;
     options.cleanup.max_dihedral_deg = 60.0;
     g_options = options;
+    update_cleanup_center_locked();
     // F2.8 temporal median (opt-in): the live laptop scan came out mushy
     // under depth-from-motion noise; averaging 3 raw frames cancels the
     // flicker. Bypassed above 0.5 m/s so fast pans stay responsive.
@@ -318,6 +344,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
         g_fusion = nullptr;
         return error_code(clip.error());
     }
+    apply_object_seed_locked();
     g_max_cloud_points = 0;
     const std::uint64_t budget =
         camlidar::memory::global_memory_budget().budget_bytes();
@@ -352,6 +379,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     g_filter = nullptr;
     delete g_turntable;
     g_turntable = nullptr;
+    g_object_seed.reset();
     g_max_cloud_points = 0;
     g_last_error = 0;
     clear_stored_frames();
@@ -723,7 +751,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetObjectSeed(JNIEnv* /*env*/, jobject 
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 5});
     }
-    g_fusion->set_object_seed(Eigen::Vector3d(sx, sy, sz));
+    g_object_seed = Eigen::Vector3d(sx, sy, sz);
+    g_fusion->set_object_seed(*g_object_seed);
+    // The components step now anchors on the object, not the clip sphere.
+    update_cleanup_center_locked();
     return ok();
 }
 
@@ -733,7 +764,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanClearObjectSeed(JNIEnv* /*env*/, jobjec
     if (g_fusion == nullptr) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 6});
     }
+    g_object_seed.reset();
     g_fusion->clear_object_seed();
+    // Back to the scan sphere anchor.
+    update_cleanup_center_locked();
     return ok();
 }
 
@@ -764,6 +798,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*th
         delete neu_filter;
         delete neu_turntable;
         return error_code(clip.error());
+    }
+    if (g_object_seed.has_value()) {
+        neu->set_object_seed(*g_object_seed);
     }
     delete g_filter;
     g_filter = neu_filter;

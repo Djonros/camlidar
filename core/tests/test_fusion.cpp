@@ -451,6 +451,82 @@ TEST_CASE("object seed integrates only the tapped object region") {
     }
 }
 
+TEST_CASE("object seed on a hole or behind the camera skips the frame") {
+    // v0.1.27: a frame whose seed reprojects onto an invalid depth pixel or
+    // behind the camera must be SKIPPED, not integrated unmasked - the old
+    // fallback dumped the whole static background into the object volume.
+    const std::uint32_t w = 24, h = 24;
+    std::vector<float> depth(static_cast<std::size_t>(w) * h, 1.0f);
+    // A hole where the seed would reproject.
+    for (std::uint32_t y = 11; y <= 12; ++y) {
+        for (std::uint32_t x = 11; x <= 12; ++x) {
+            depth[y * w + x] = 0.0f;
+        }
+    }
+    camlidar::capture::DepthFrame frame;
+    frame.header.width = w;
+    frame.header.height = h;
+    frame.header.depth_scale = 1.0f;
+    frame.header.timestamp_ns = 1;
+    frame.header.source = DepthSource::LidarSceneDepth;
+    frame.header.intrinsics = Intrinsics{static_cast<double>(w), static_cast<double>(w),
+                                         static_cast<double>(w) * 0.5,
+                                         static_cast<double>(h) * 0.5, w, h};
+    frame.header.camera_pose = Pose{};
+    frame.depth_meters = depth.data();
+    frame.size_pixels = depth.size();
+    auto bytes = camlidar::capture::encode_frame_bytes(frame);
+    REQUIRE(bytes.is_ok());
+
+    FusionOptions options;
+    options.max_depth_step = 10.0f;
+
+    // Seed reprojects onto the hole (pixel (11, 11) at identity pose):
+    // the frame is skipped, the volume stays empty (build_mesh on an
+    // empty volume errors, which is fine here).
+    FusionStage hole_stage(options);
+    hole_stage.set_object_seed(Eigen::Vector3d((11.5 - 12.0) * 1.0 / 24.0,
+                                               (11.5 - 12.0) * 1.0 / 24.0, 1.0));
+    REQUIRE(hole_stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    CHECK(hole_stage.frames_fused() == 0);
+
+    // Seed behind the camera (negative camera z): same skip.
+    FusionStage behind_stage(options);
+    behind_stage.set_object_seed(Eigen::Vector3d(0.0, 0.0, -1.0));
+    REQUIRE(behind_stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    CHECK(behind_stage.frames_fused() == 0);
+
+    // Seed reprojecting outside the frame: same skip.
+    FusionStage off_screen_stage(options);
+    off_screen_stage.set_object_seed(Eigen::Vector3d(10.0, 0.0, 1.0));
+    REQUIRE(off_screen_stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    CHECK(off_screen_stage.frames_fused() == 0);
+
+    // A valid seed still fuses (control; seed pixel (17, 17) far from the
+    // hole and inside the frame).
+    FusionStage valid_stage(options);
+    valid_stage.set_object_seed(Eigen::Vector3d((17.5 - 12.0) * 1.0 / 24.0,
+                                                (17.5 - 12.0) * 1.0 / 24.0, 1.0));
+    REQUIRE(valid_stage
+                .process_chunk(camlidar::pipeline::ChunkView{
+                    reinterpret_cast<const std::byte*>(bytes.value().data()),
+                    bytes.value().size(), 0, 1})
+                .is_ok());
+    CHECK(valid_stage.frames_fused() == 1);
+}
+
 TEST_CASE("volume disabled matches the default fusion output bit-for-bit") {
     const std::vector<std::uint8_t> stream = make_stream(3);
     FusionStage baseline(FusionOptions{});
