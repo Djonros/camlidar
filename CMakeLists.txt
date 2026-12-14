@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(camlidar
-    VERSION 0.1.26
+    VERSION 0.1.27
     DESCRIPTION "Camlidar - mobile 3D scanning core"
     LANGUAGES C CXX)
 
