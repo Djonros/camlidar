@@ -104,6 +104,39 @@ void update_cleanup_center_locked() {
     }
 }
 
+// Scan-size adaptation (quality presets): derives the preset from the
+// effective scan extent and applies it to both live stages and the stored
+// configs (so scanReprocess rebuilds with the same values).
+//   - Object mode (seed set, clip off): the true object size is unknown at
+//     runtime, so the gate drops to the Small preset: a fixed 8-ray gate on
+//     a hand-held object suppressed most of its surface - the mesh came out
+//     ragged everywhere except the "large object" volume setting, where the
+//     per-voxel ray overlap happens to reach 8 anyway.
+//   - Sphere mode: preset_for_radius(radius) scales the gate and the
+//     temporal-median bypass speed together.
+// The volume keeps every integrated voxel, so retuning mid-scan only
+// changes which cells the next extraction meshes - no data loss.
+// Callers hold g_fusion_mutex.
+void apply_quality_preset_locked() {
+    camlidar::capture::QualityPreset preset;
+    if (g_object_seed.has_value() && !g_volume.enabled) {
+        // Object mode: the true object size is unknown, bias small.
+        preset = camlidar::capture::QualityPreset::Small;
+    } else {
+        preset = camlidar::capture::preset_for_radius(g_volume.radius);
+    }
+    const std::uint32_t gate = camlidar::capture::min_observations_for(preset);
+    g_options.min_observation_count = gate;
+    if (g_fusion != nullptr) {
+        g_fusion->set_min_observation_count(gate);
+    }
+    g_filter_config.temporal_max_speed_mps =
+        camlidar::capture::temporal_max_speed_for(preset);
+    if (g_filter != nullptr) {
+        static_cast<void>(g_filter->set_config(g_filter_config));
+    }
+}
+
 // Export-editing overlay (crop sphere / recenter / scale) applied by the
 // viewer reads and scanExport; the raw cloud stays untouched. Bumped on
 // every config change so the viewer can detect edits without polling.
@@ -281,11 +314,17 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     // accuracy from multi-view averaging. Fits the memory budget: a full
     // 1 m^3 scan sphere is ~2M observed voxels (~12 MB sdf+weight).
     options.voxel_size = 0.008f;
-    // Extraction gate: a surface cell meshes only after 8 integrating rays
+    // Extraction gate: a surface cell meshes only after N integrating rays
     // observed every corner (RC2). Replaces the old weight>=25 peripheral
     // gate: the observation count is the real number of measurements, not
-    // a confidence proxy.
-    options.min_observation_count = 8;
+    // a confidence proxy. N follows the scan-size quality preset - a fixed
+    // 8 was unreachable for small volumes (ragged, hole-ridden mesh) while
+    // large volumes overlap enough to hit it; apply_quality_preset_locked()
+    // retunes both live stages and g_options from the clip radius / object
+    // seed right below. The value here is only the pre-retune starting
+    // point (Medium).
+    options.min_observation_count = camlidar::capture::min_observations_for(
+        camlidar::capture::QualityPreset::Medium);
     // F2.9 cleanup, every step on for the live build. The components step
     // keeps the mesh piece holding the scan sphere center; outliers drop
     // vertices 2 sigma past the mean neighbour distance; fins/shells remove
@@ -309,14 +348,20 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     options.cleanup.holes_enabled = true;
     options.cleanup.max_hole_boundary_edges = 128;
     options.cleanup.smoothing_enabled = true;
-    options.cleanup.smoothing_iterations = 2;
+    // 4 passes: 2 left visible voxel-lattice facets on fused surfaces;
+    // the dihedral mask still pins sharp edges.
+    options.cleanup.smoothing_iterations = 4;
     options.cleanup.max_dihedral_deg = 60.0;
     g_options = options;
     update_cleanup_center_locked();
     // F2.8 temporal median (opt-in): the live laptop scan came out mushy
     // under depth-from-motion noise; averaging 3 raw frames cancels the
-    // flicker. Bypassed above 0.5 m/s so fast pans stay responsive.
+    // flicker. The bypass speed follows the scan-size preset (see
+    // apply_quality_preset_locked): 0.5 m/s cut the median off during
+    // almost every normal pan, leaving single-frame noise in the fusion -
+    // one of the sources of the ragged mesh.
     g_filter_config.temporal_median_enabled = true;
+    apply_quality_preset_locked();
     clear_stored_frames();
     reset_mesh_edit_locked();
     if (g_filter != nullptr) {
@@ -743,6 +788,10 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetVolume(JNIEnv* /*env*/, jobject /*th
     }
     // F2.9: the components step follows the scan sphere.
     update_cleanup_center_locked();
+    // Scan-size adaptation: the observation gate and the temporal-median
+    // bypass speed follow the new radius (mid-scan retune; already fused
+    // voxels are untouched, only the next extraction changes).
+    apply_quality_preset_locked();
     // F5.6 [F2.8]: re-derive the filter's range ceiling from the new
     // sphere; the next frame re-narrows it with the actual camera pose.
     update_filter_max_dist_locked();
@@ -770,6 +819,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetObjectSeed(JNIEnv* /*env*/, jobject 
     g_fusion->set_object_seed(*g_object_seed);
     // The components step now anchors on the object, not the clip sphere.
     update_cleanup_center_locked();
+    // Object mode relaxes the gate to the Small preset (see
+    // apply_quality_preset_locked).
+    apply_quality_preset_locked();
     return ok();
 }
 
@@ -783,6 +835,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanClearObjectSeed(JNIEnv* /*env*/, jobjec
     g_fusion->clear_object_seed();
     // Back to the scan sphere anchor.
     update_cleanup_center_locked();
+    // Gate follows the clip sphere radius again (no seed override).
+    apply_quality_preset_locked();
     return ok();
 }
 

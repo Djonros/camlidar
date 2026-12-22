@@ -43,6 +43,62 @@
 namespace camlidar {
 namespace capture {
 
+// Scan-size presets: the observation gate and the temporal-median speed
+// limit must scale with the volume being fused. A small sphere scanned at a
+// comfortable distance barely overlaps itself per frame, so a fixed 8-ray
+// gate suppresses most of the surface ("рваный" mesh); a large sphere gets
+// many overlapping rays per voxel and tolerates (and needs) a higher gate.
+enum class QualityPreset : std::uint32_t {
+    Small = 0,   // clip radius < ~0.3 m (hand-held objects)
+    Medium = 1,  // ~0.3..0.7 m
+    Large = 2,  // > 0.7 m (furniture and up)
+};
+
+// Preset -> extraction gate (FusionOptions/SurfaceExtractorConfig
+// min_observation_count). Deterministic table shared by the core tests and
+// the platform apps.
+[[nodiscard]] constexpr std::uint32_t min_observations_for(QualityPreset preset) noexcept {
+    switch (preset) {
+        case QualityPreset::Small:
+            return 2;
+        case QualityPreset::Large:
+            return 8;
+        case QualityPreset::Medium:
+            break;
+    }
+    return 4;
+}
+
+// Preset -> depth-filter temporal_max_speed_mps (DepthFilterStage keeps the
+// 3-frame median active below this camera speed; bypassing it on every
+// modest move leaves single-frame depth-from-motion noise in the fusion).
+[[nodiscard]] constexpr float temporal_max_speed_for(QualityPreset preset) noexcept {
+    switch (preset) {
+        case QualityPreset::Small:
+            return 0.6f;
+        case QualityPreset::Large:
+            return 1.0f;
+        case QualityPreset::Medium:
+            break;
+    }
+    return 0.8f;
+}
+
+// Maps a scan-sphere radius (meters) to a preset. Non-finite or
+// non-positive radii fall back to Medium (the historical default behavior).
+[[nodiscard]] constexpr QualityPreset preset_for_radius(double radius_m) noexcept {
+    if (!(radius_m > 0.0) || !std::isfinite(radius_m)) {
+        return QualityPreset::Medium;
+    }
+    if (radius_m < 0.3) {
+        return QualityPreset::Small;
+    }
+    if (radius_m > 0.7) {
+        return QualityPreset::Large;
+    }
+    return QualityPreset::Medium;
+}
+
 struct FusionOptions {
     // Depth validity window in meters (pixel filter before unprojection).
     float min_depth = 0.0f;
@@ -88,6 +144,22 @@ public:
         options_.cleanup = cleanup;
     }
     [[nodiscard]] const MeshCleanupConfig& cleanup() const noexcept { return options_.cleanup; }
+
+    // Runtime quality retune (scan-size adaptation): replaces the extraction
+    // gate and returns the effective value. The volume itself is untouched,
+    // so already-integrated voxels keep their sdf/weight/obs; the new gate
+    // applies to every subsequent extraction (build_mesh / legacy accessors)
+    // and is carried by pause/resume and scanReprocess. The platform calls
+    // this from the volume hook whenever the clip radius crosses a preset
+    // boundary, so small volumes stop losing most of their surface to an
+    // 8-ray gate while large volumes stay noise-gated.
+    std::uint32_t set_min_observation_count(std::uint32_t count) noexcept {
+        options_.min_observation_count = count == 0 ? 1 : count;
+        return options_.min_observation_count;
+    }
+    [[nodiscard]] std::uint32_t min_observation_count() const noexcept {
+        return options_.min_observation_count;
+    }
 
     [[nodiscard]] std::uint32_t stage_type_id() const noexcept override {
         return kStageTypeId;
