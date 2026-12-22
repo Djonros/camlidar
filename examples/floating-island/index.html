@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="An interactive Three.js floating island you can orbit, light lantern by lantern at dusk." />
+    <title>Floating Island — Interactive Three.js Scene</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <main id="scene-container" aria-label="Interactive 3D floating island. Drag to orbit, scroll to zoom, click the island to light the lanterns."></main>
+
+    <div class="vignette" aria-hidden="true"></div>
+
+    <section class="panel" aria-labelledby="scene-title">
+      <p class="eyebrow">Three.js · Interactive scene</p>
+      <h1 id="scene-title">The Floating Island</h1>
+      <p class="lede">
+        A little island adrift above the clouds. Orbit around it, slip into
+        dusk, and click the island to light its lanterns one by one.
+      </p>
+
+      <div class="controls" role="group" aria-label="Scene controls">
+        <button id="lanternButton" class="btn btn-primary" type="button" aria-pressed="false">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="lanternButtonLabel">Light the lanterns</span>
+        </button>
+        <button id="duskButton" class="btn" type="button" aria-pressed="false">
+          <span aria-hidden="true">☾</span>
+          <span id="duskButtonLabel">Dusk</span>
+        </button>
+        <button id="orbitButton" class="btn is-active" type="button" aria-pressed="true">
+          <span aria-hidden="true">⟳</span>
+          <span>Auto-orbit</span>
+        </button>
+      </div>
+    </section>
+
+    <div class="chip" aria-live="polite">
+      <span class="chip-dot" id="chipDot" aria-hidden="true"></span>
+      <span><strong id="litCount">0 / 7</strong> lanterns lit</span>
+    </div>
+
+    <p class="hint">
+      Drag to orbit · Scroll to zoom · <strong>Click the island to light the lanterns</strong> ·
+      Click one lantern to toggle it · <span class="keys"><kbd>L</kbd> lanterns <kbd>D</kbd> dusk <kbd>R</kbd> rotate</span>
+    </p>
+
+    <div id="lanternTooltip" class="tooltip" role="status" aria-hidden="true"></div>
+
+    <div id="loader" class="loader" aria-label="Loading the island">
+      <div class="loader-orb" aria-hidden="true"></div>
+      <p>Raising the island…</p>
+    </div>
+
+    <div id="loadError" class="load-error" hidden>
+      <strong>The island is still loading.</strong>
+      <span>This scene loads Three.js from a CDN — please check your connection and refresh.</span>
+    </div>
+
+    <noscript>
+      <div class="load-error">
+        <strong>JavaScript is disabled.</strong>
+        <span>This interactive 3D scene needs JavaScript (and WebGL) to run.</span>
+      </div>
+    </noscript>
+
+    <script>
+      // Friendly fallback message if the CDN module never arrives.
+      window.setTimeout(function () {
+        if (!window.__floatingIslandReady) {
+          var el = document.getElementById('loadError');
+          if (el) el.hidden = false;
+        }
+      }, 9000);
+    </script>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
