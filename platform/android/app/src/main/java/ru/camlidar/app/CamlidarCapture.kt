@@ -12,6 +12,14 @@ object CamlidarCapture {
         System.loadLibrary("camlidar_jni")
     }
 
+    // Scan profile enum values shared with core (ScanProfile.h).
+    const val PROFILE_AUTO = 0
+    const val PROFILE_SMALL = 1
+    const val PROFILE_MEDIUM = 2
+    const val PROFILE_LARGE = 3
+    const val LIGHTING_NORMAL = 0
+    const val LIGHTING_LOW = 1
+
     /** Creates (or recreates) the fusion session; sets the memory budget. */
     external fun scanStart(totalRamBytes: Long): Int
 
@@ -73,11 +81,33 @@ object CamlidarCapture {
     /** Number of in-memory frames kept for reprocess (may be < frames fused). */
     external fun scanFramesStored(): Long
 
+    /** Frames rejected by the 200 MiB replay buffer; >0 means partial replay. */
+    external fun scanFramesDropped(): Long
+
     /**
      * Rebuilds the fusion session and replays stored frames with the current
      * volume. Holds the fusion mutex for the whole replay (same as export).
      */
     external fun scanReprocess(): Int
+
+    /**
+     * Applies a scan profile (object class + lighting + measured median
+     * distance). [rebuild] forces a fresh TSDF session because voxel size
+     * and the depth window are fixed for a FusionStage; without it only the
+     * live-settable knobs (depth filter, observation gate, cleanup, mask
+     * tolerances) change. Returns
+     * [resolved, minMm, maxMm, targetMm, volumeRadiusMm, voxelMm,
+     * requestedSize, requestedLighting] or null.
+     */
+    external fun scanSetProfile(
+        size: Int,
+        lighting: Int,
+        distanceM: Float,
+        rebuild: Boolean,
+    ): LongArray?
+
+    /** Current profile info; same layout as [scanSetProfile]. */
+    external fun scanProfileInfo(): LongArray?
 
     /**
      * Turntable mode: the phone stays put, the object rotates. When

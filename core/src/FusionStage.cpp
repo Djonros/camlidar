@@ -33,6 +33,13 @@ constexpr std::uint32_t kMaxSerializedBlocks = 65536;
 constexpr std::size_t kBlockVoxels = TsdfConfig::kBlockDim * TsdfConfig::kBlockDim *
                                      TsdfConfig::kBlockDim;
 
+bool object_mask_valid(const ObjectMaskConfig& config) noexcept {
+    return std::isfinite(config.slope_tolerance) &&
+           std::isfinite(config.range_tolerance) &&
+           config.slope_tolerance > 0.0f && config.range_tolerance > 0.0f &&
+           config.min_pixels > 0;
+}
+
 bool volume_clip_valid(const VolumeClip& clip) noexcept {
     if (!clip.enabled) {
         return true;
@@ -65,6 +72,15 @@ void FusionStage::set_object_seed(const Eigen::Vector3d& seed) noexcept {
 
 void FusionStage::clear_object_seed() noexcept {
     object_seed_.reset();
+}
+
+void FusionStage::set_object_mask_config(ObjectMaskConfig config) noexcept {
+    if (!object_mask_valid(config)) {
+        // Fall back to the struct defaults; a bad platform argument must not
+        // turn the mask off silently or flood-fill the whole frame.
+        config = ObjectMaskConfig{};
+    }
+    object_mask_config_ = config;
 }
 
 Result<pipeline::StageStatus, Error> FusionStage::process_chunk(pipeline::ChunkView chunk) {
@@ -351,6 +367,8 @@ Result<geometry::Mesh, Error> FusionStage::build_mesh() {
             return extracted;
         }
         extracted_mesh_ = std::move(extracted.value());
+        cached_vertex_count_ = extracted_mesh_.vertex_count();
+        cached_triangle_count_ = extracted_mesh_.triangle_count();
         extracted_for_frames_ = frames_fused_;
         extracted_valid_ = true;
         points_.clear();
@@ -408,6 +426,8 @@ void FusionStage::refresh_extraction_locked() noexcept {
         return;
     }
     extracted_mesh_ = std::move(extracted.value());
+    cached_vertex_count_ = extracted_mesh_.vertex_count();
+    cached_triangle_count_ = extracted_mesh_.triangle_count();
     extracted_for_frames_ = frames_fused_;
     extracted_valid_ = true;
 

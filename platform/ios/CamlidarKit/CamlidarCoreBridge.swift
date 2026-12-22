@@ -13,7 +13,7 @@ public final class CamlidarCore {
 
     /// Semantic version of the C++ core (matches CMake project version).
     public func version() -> String {
-        return "0.1.28"
+        return "0.1.29"
     }
 
     /// Active compute backend identifier. "cpu" until Metal compute lands;

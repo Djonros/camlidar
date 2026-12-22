@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +53,12 @@ fun ScanScreen(
 ) {
     val context = LocalContext.current
     val s = L10n.strings(lang)
+    val profileChoices = listOf(
+        CamlidarCapture.PROFILE_AUTO,
+        CamlidarCapture.PROFILE_SMALL,
+        CamlidarCapture.PROFILE_MEDIUM,
+        CamlidarCapture.PROFILE_LARGE,
+    )
 
     var cameraGranted by remember {
         mutableStateOf(
@@ -67,6 +76,7 @@ fun ScanScreen(
     var rawDepthMode by remember { mutableStateOf(false) }
     var captureState by remember { mutableStateOf(CaptureState.IDLE) }
     var storedFrames by remember { mutableStateOf(0L) }
+    var droppedFrames by remember { mutableStateOf(0L) }
     var volumeEnabled by remember { mutableStateOf(false) }
     var volumeRadius by remember { mutableStateOf(ArCoreMath.VOLUME_DEFAULT_RADIUS) }
     var volumeDist by remember { mutableStateOf(0.0) }
@@ -74,6 +84,40 @@ fun ScanScreen(
     var turntable by remember { mutableStateOf(false) }
     var objectMode by remember { mutableStateOf(false) }
     var objectSeeded by remember { mutableStateOf(false) }
+    // Scan profile (v0.1.29): object class + lighting. profileResolved is
+    // what Auto picked, and the min/max envelope feeds the distance hint.
+    var profileSize by remember { mutableStateOf(CamlidarCapture.PROFILE_AUTO) }
+    var lowLight by remember { mutableStateOf(false) }
+    var applyingProfile by remember { mutableStateOf(false) }
+    var profileResolved by remember { mutableStateOf(CamlidarCapture.PROFILE_MEDIUM) }
+    var profileMinM by remember { mutableStateOf(0.30) }
+    var profileMaxM by remember { mutableStateOf(1.50) }
+    var distanceM by remember { mutableStateOf(0.0) }
+    var distanceValid by remember { mutableStateOf(false) }
+
+    // Core returns [resolved, minMm, maxMm, targetMm, radiusMm, voxelMm,
+    // requestedSize, requestedLighting]. The last two restore the UI after a
+    // screen re-entry: the native session keeps the profile, the Compose
+    // state does not.
+    fun applyProfileInfo(info: LongArray?) {
+        if (info == null || info.size < 6) {
+            return
+        }
+        profileResolved = info[0].toInt()
+        profileMinM = info[1] / 1000.0
+        profileMaxM = info[2] / 1000.0
+        if (info.size >= 8) {
+            profileSize = info[6].toInt()
+            lowLight = info[7].toInt() == CamlidarCapture.LIGHTING_LOW
+        }
+    }
+
+    fun profileLabel(size: Int): String = when (size) {
+        CamlidarCapture.PROFILE_SMALL -> s.scanProfileSmall
+        CamlidarCapture.PROFILE_LARGE -> s.scanProfileLarge
+        CamlidarCapture.PROFILE_MEDIUM -> s.scanProfileMedium
+        else -> s.scanProfileAuto
+    }
 
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -147,6 +191,7 @@ fun ScanScreen(
                 tracking = tr
                 rawDepthMode = rawDepth
                 storedFrames = CamlidarCapture.scanFramesStored()
+                droppedFrames = CamlidarCapture.scanFramesDropped()
             },
             onCaptureState = { state ->
                 captureState = state
@@ -159,7 +204,66 @@ fun ScanScreen(
                 volumeDist = distM
             },
             onObjectSeed = { seeded -> objectSeeded = seeded },
+            onDistance = { measured, _ ->
+                distanceM = measured
+                distanceValid = measured > 0.0
+            },
+            onProfileInfo = { info -> applyProfileInfo(info) },
         )
+    }
+    // The renderer may already hold a profile from an earlier scan (screen
+    // re-entry); mirror it into the UI instead of showing defaults.
+    LaunchedEffect(renderer) {
+        applyProfileInfo(renderer.refreshProfileInfo())
+    }
+
+    fun applyProfileAsync(size: Int, lightingLow: Boolean) {
+        if (applyingProfile || reprocessing || exporting) {
+            return
+        }
+        // A size change moves the TSDF lattice -> replay. Lighting alone is a
+        // live filter/gate change and stays instant. Pinning the size Auto
+        // already resolved to is not a lattice change, so do not force a
+        // replay for it; JNI still rebuilds by itself if Auto re-resolves to
+        // a different class.
+        val effectiveCurrent =
+            if (profileSize == CamlidarCapture.PROFILE_AUTO) profileResolved else profileSize
+        val rebuild =
+            size != CamlidarCapture.PROFILE_AUTO && size != effectiveCurrent
+        if (rebuild && frames > 0 && droppedFrames > 0) {
+            // The 200 MiB replay buffer overflowed: JNI would refuse anyway,
+            // but the user gets the precise reason instead of "failed".
+            status = s.scanReprocessPartial
+            return
+        }
+        val previousSize = profileSize
+        val previousLowLight = lowLight
+        profileSize = size
+        lowLight = lightingLow
+        applyingProfile = true
+        status = s.scanProfileApplying
+        scope.launch(Dispatchers.IO) {
+            val info = renderer.applyProfile(
+                size,
+                lightingLow,
+                renderer.currentDistanceM(),
+                rebuild,
+            )
+            scope.launch(Dispatchers.Main) {
+                applyingProfile = false
+                if (info != null) {
+                    applyProfileInfo(info)
+                    renderer.invalidatePreview()
+                    status = s.scanProfileApplied
+                } else {
+                    // JNI refused (invalid enum, failed replay, overflowed
+                    // buffer): restore the row so it matches the live core.
+                    profileSize = previousSize
+                    lowLight = previousLowLight
+                    status = s.scanProfileFailed
+                }
+            }
+        }
     }
 
     fun reprocessAsync() {
@@ -224,6 +328,7 @@ fun ScanScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -278,6 +383,77 @@ fun ScanScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
+            // Scan profile: selectable before Start, not only during a scan.
+            // A size change replays the stored frames (voxel lattice), a
+            // lighting change applies live.
+            Text(text = s.scanProfileTitle, style = MaterialTheme.typography.bodyMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (size in profileChoices) {
+                    if (profileSize == size) {
+                        Button(
+                            onClick = { applyProfileAsync(size, lowLight) },
+                            enabled = !applyingProfile,
+                        ) {
+                            Text(
+                                text = profileLabel(size),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { applyProfileAsync(size, lowLight) },
+                            enabled = !applyingProfile,
+                        ) {
+                            Text(
+                                text = profileLabel(size),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+            }
+            if (profileSize == CamlidarCapture.PROFILE_AUTO) {
+                Text(
+                    text = L10n.sub(s.scanProfileResolvedAuto, profileLabel(profileResolved)),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                androidx.compose.material3.Switch(
+                    checked = lowLight,
+                    onCheckedChange = { checked -> applyProfileAsync(profileSize, checked) },
+                    enabled = !applyingProfile,
+                )
+                Column {
+                    Text(text = s.scanLightingLow, style = MaterialTheme.typography.bodyMedium)
+                    Text(text = s.scanLightingHint, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            val distanceStatus = when {
+                !distanceValid || distanceM <= 0.0 -> s.scanDistanceUnknown
+                distanceM < profileMinM -> s.scanDistanceNear
+                distanceM > profileMaxM -> s.scanDistanceFar
+                else -> s.scanDistanceOk
+            }
+            Text(
+                text = L10n.sub4(
+                    s.scanDistanceLine,
+                    String.format(java.util.Locale.US, "%.2f", distanceM),
+                    distanceStatus,
+                    String.format(java.util.Locale.US, "%.2f", profileMinM),
+                    String.format(java.util.Locale.US, "%.2f", profileMaxM),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
             if (captureState != CaptureState.IDLE) {
                 val radiusLabel = String.format(java.util.Locale.US, "%.2f", volumeRadius)
                 val distLabel = String.format(java.util.Locale.US, "%.2f", volumeDist)
@@ -344,14 +520,19 @@ fun ScanScreen(
                         )
                     }
                 }
-                val canReprocess = frames > 0 && storedFrames == frames && !reprocessing && !exporting
+                // Stored frames are the unfiltered input stream, so they can
+                // outnumber frames_fused; only a non-zero drop count means the
+                // 200 MiB replay buffer is missing the tail of the scan.
+                val canReprocess =
+                    frames > 0 && storedFrames >= frames && droppedFrames == 0L &&
+                        !reprocessing && !exporting
                 Button(
                     onClick = { reprocessAsync() },
                     enabled = canReprocess,
                 ) {
                     Text(text = if (reprocessing) s.scanReprocessRunning else s.scanReprocess)
                 }
-                if (frames > 0 && storedFrames < frames) {
+                if (frames > 0 && droppedFrames > 0) {
                     Text(
                         text = s.scanReprocessPartial,
                         style = MaterialTheme.typography.bodySmall,
@@ -441,8 +622,11 @@ fun ScanScreen(
         OutlinedButton(onClick = onBack) {
             Text(text = s.scanBack)
         }
-        status?.let {
-            Text(text = it, style = MaterialTheme.typography.bodySmall)
+        status?.let { raw ->
+            // The renderer reports a failed apply before the async call can
+            // set its own message; localize that one key here.
+            val text = if (raw == "scan_set_profile_failed") s.scanProfileFailed else raw
+            Text(text = text, style = MaterialTheme.typography.bodySmall)
         }
     }
 }

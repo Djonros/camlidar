@@ -8,6 +8,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -68,6 +69,12 @@ class ScanRenderer(
     private val onError: (message: String) -> Unit,
     private val onVolumeInfo: (enabled: Boolean, radius: Double, distM: Double) -> Unit,
     private val onObjectSeed: (seeded: Boolean) -> Unit = {},
+    // Measured working distance: median depth of the central third (m) and
+    // the share of valid depth pixels. Feeds the "closer / farther" line and
+    // the one-shot Auto profile resolution.
+    private val onDistance: (distanceM: Double, validRatio: Double) -> Unit = { _, _ -> },
+    // [resolved, minMm, maxMm, targetMm, volumeRadiusMm, voxelMm].
+    private val onProfileInfo: (info: LongArray) -> Unit = {},
 ) : GLSurfaceView.Renderer {
 
     // ARCore Session is not thread-safe: lifecycle callbacks run on the
@@ -166,6 +173,17 @@ class ScanRenderer(
     // from the UI thread, read on the GL thread.
     @Volatile private var turntableMode = false
 
+    // Scan profile (v0.1.29): the user's object class + lighting choice and
+    // the guidance data the core resolved for it. Auto is re-resolved once
+    // from the first measured distance when a scan starts from scratch.
+    @Volatile private var profileSize = CamlidarCapture.PROFILE_AUTO
+    @Volatile private var lowLight = false
+    @Volatile private var profileVolumeRadius = ArCoreMath.VOLUME_DEFAULT_RADIUS
+    @Volatile private var lastMedianM = 0.0
+    @Volatile private var lastValidRatio = 0.0
+    @Volatile private var autoProfileResolved = false
+    private var framesSinceDistance = 0
+
     private val viewMatrix = FloatArray(16)
     private val projMatrix = FloatArray(16)
     private var haveArMvp = false
@@ -190,6 +208,12 @@ class ScanRenderer(
     // garbage zero-vertex tail at the origin).
     private var previewVertCount: Int = 0
     @Volatile private var lastFrames: Long = -1
+    // Stats/preview polling cadence. Extraction of the full TSDF is the
+    // expensive part; 4 Hz is plenty for a preview and leaves the CPU to the
+    // fusion/ARCore loop (the previous code re-extracted on every fused
+    // frame because scanStats() itself triggered extraction).
+    private var lastPreviewMs = 0L
+    private var lastStatsMs = 0L
 
     // Shaders/program handles.
     private var program = 0
@@ -323,6 +347,8 @@ class ScanRenderer(
         indexCount = 0
         previewVertCount = 0
         lastFrames = -1
+        lastPreviewMs = 0L
+        lastStatsMs = 0L
         // The rebuilt session's pose has no continuity with the discarded
         // one: force the next Start to fuse immediately.
         lastFusedPose = DoubleArray(0)
@@ -427,12 +453,101 @@ class ScanRenderer(
         // create it here so ARMED frames land somewhere. An existing
         // session is never replaced - Start continues the current cloud.
         ensureFusionSession()
-        pendingAutoCenter = true
+        if (profileSize == CamlidarCapture.PROFILE_AUTO && !autoProfileResolved) {
+            val frames = CamlidarCapture.scanStats()?.getOrNull(0) ?: 0L
+            if (frames > 0L) {
+                // Continuing an existing cloud: keep its lattice.
+                autoProfileResolved = true
+            } else if (lastMedianM > 0.0) {
+                // Auto from the distance measured while aiming. With no
+                // distance yet the first tracked frame resolves it below.
+                val info = applyProfile(
+                    CamlidarCapture.PROFILE_AUTO,
+                    lowLight,
+                    lastMedianM,
+                    rebuild = true,
+                )
+                if (info != null) {
+                    postProfileInfo(info)
+                }
+                autoProfileResolved = true
+            }
+        }
+        if (!objectMode && !volume.enabled) {
+            volume = volume.copy(radius = profileVolumeRadius)
+        }
+        // Object mode integrates the tap-seeded continuity mask; letting the
+        // clip sphere re-enable itself on Start would slice the object.
+        pendingAutoCenter = !objectMode
         captureState = CaptureState.ARMED
     }
 
     fun requestAutoCenter() {
         pendingAutoCenter = true
+    }
+
+    /** Measured median working distance, meters (0 = no valid depth yet). */
+    fun currentDistanceM(): Double = lastMedianM
+
+    /**
+     * Applies a scan profile through the JNI. [rebuild] forces a replay (the
+     * TSDF lattice changes with the object class); lighting-only changes can
+     * skip it. Returns the core info array and updates the auto-centre
+     * radius. Safe from any thread: the fusion mutex serializes it with the
+     * capture loop.
+     */
+    fun applyProfile(
+        size: Int,
+        lightingLow: Boolean,
+        distanceM: Double,
+        rebuild: Boolean,
+    ): LongArray? {
+        val info = CamlidarCapture.scanSetProfile(
+            size,
+            if (lightingLow) CamlidarCapture.LIGHTING_LOW else CamlidarCapture.LIGHTING_NORMAL,
+            distanceM.toFloat(),
+            rebuild,
+        )
+        if (info == null) {
+            postErrorOnce("scan_set_profile_failed")
+            return null
+        }
+        profileSize = size
+        lowLight = lightingLow
+        if (info.size >= 5 && info[4] > 0) {
+            profileVolumeRadius = info[4] / 1000.0
+            if (volume.enabled) {
+                applyVolume(volume.copy(radius = profileVolumeRadius))
+            } else {
+                volume = volume.copy(radius = profileVolumeRadius)
+            }
+        }
+        return info
+    }
+
+    fun currentProfileSize(): Int = profileSize
+
+    /**
+     * Profile info of the live core session (survives screen re-entry). Also
+     * re-syncs this renderer's fields: the native session outlives the
+     * Compose screen, and a fresh renderer must not start an Auto resolution
+     * that would wipe the profile the previous screen already applied.
+     */
+    fun refreshProfileInfo(): LongArray? {
+        val info = CamlidarCapture.scanProfileInfo() ?: return null
+        if (info.size >= 8) {
+            profileSize = info[6].toInt()
+            lowLight = info[7].toInt() == CamlidarCapture.LIGHTING_LOW
+        }
+        if (info.size >= 5 && info[4] > 0) {
+            profileVolumeRadius = info[4] / 1000.0
+        }
+        return info
+    }
+
+    private fun postProfileInfo(info: LongArray) {
+        val copy = info.copyOf()
+        mainHandler.post { onProfileInfo(copy) }
     }
 
     /**
@@ -462,6 +577,12 @@ class ScanRenderer(
      */
     fun setObjectMode(enabled: Boolean) {
         objectMode = enabled
+        // The mask, not the clip sphere, bounds an object-mode scan. Drop the
+        // sphere as soon as the mode turns on so it cannot slice the object
+        // between the toggle and the first tap.
+        if (enabled && volume.enabled) {
+            applyVolume(volume.copy(enabled = false))
+        }
         if (!enabled && objectSeeded) {
             objectSeeded = false
             val rc = CamlidarCapture.scanClearObjectSeed()
@@ -474,6 +595,7 @@ class ScanRenderer(
 
     fun invalidatePreview() {
         lastFrames = -1
+        lastPreviewMs = 0L
     }
 
     fun attachGestures(view: GLSurfaceView) {
@@ -537,8 +659,14 @@ class ScanRenderer(
         indexCount = 0
         previewVertCount = 0
         lastFrames = -1
+        lastPreviewMs = 0L
+        lastStatsMs = 0L
         lastFusedPose = DoubleArray(0)
         framesSinceFused = 0
+        lastMedianM = 0.0
+        lastValidRatio = 0.0
+        framesSinceDistance = 0
+        autoProfileResolved = false
         // The fresh native session has no seed; sync the Kotlin flag so the
         // next tap in object mode plants a new one.
         objectSeeded = false
@@ -766,6 +894,45 @@ class ScanRenderer(
                 }
             }
 
+            // Working-distance guidance (v0.1.29): median of the central
+            // third every N frames. Feeds the closer/farther line and the
+            // one-shot Auto resolution; the sort is cheap at 2 Hz.
+            framesSinceDistance++
+            if (framesSinceDistance >= DISTANCE_INTERVAL_FRAMES && valid >= 1000) {
+                framesSinceDistance = 0
+                val medianMm = ArCoreMath.medianCentralThird(lastDepthMm, width, height)
+                if (medianMm > 0.0) {
+                    lastMedianM = medianMm / ArCoreMath.MM_PER_METER
+                    lastValidRatio = valid.toDouble() / pixels.toDouble()
+                    val distance = lastMedianM
+                    val ratio = lastValidRatio
+                    mainHandler.post { onDistance(distance, ratio) }
+                }
+            }
+
+            // Auto profile: the first real distance measurement after Start
+            // refines the Medium fallback while the volume is still empty.
+            // Once frames exist, the profile stays put (a voxel change would
+            // require a replay) and the user can switch it explicitly.
+            if (captureState == CaptureState.CAPTURING &&
+                profileSize == CamlidarCapture.PROFILE_AUTO &&
+                !autoProfileResolved && lastMedianM > 0.0
+            ) {
+                autoProfileResolved = true
+                val frames = CamlidarCapture.scanStats()?.getOrNull(0) ?: 0L
+                if (frames == 0L) {
+                    val info = applyProfile(
+                        CamlidarCapture.PROFILE_AUTO,
+                        lowLight,
+                        lastMedianM,
+                        rebuild = true,
+                    )
+                    if (info != null) {
+                        postProfileInfo(info)
+                    }
+                }
+            }
+
             if (pendingAutoCenter) {
                 applyAutoCenter(valid)
             }
@@ -986,11 +1153,20 @@ class ScanRenderer(
     // ---- preview ----
 
     private fun updatePreview() {
+        // Extraction + full mesh copy through JNI at 4 Hz, not per fused
+        // frame. At 20 fused frames/s a large scan copied tens of megabytes
+        // per second and re-ran marching tetrahedra just to refresh a
+        // preview the eye cannot resolve faster anyway.
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPreviewMs < PREVIEW_INTERVAL_MS) {
+            return
+        }
         val stats = CamlidarCapture.scanStats() ?: return
         val frames = stats[0]
         if (frames == lastFrames) {
             return
         }
+        lastPreviewMs = now
         lastFrames = frames
         val verts = CamlidarCapture.scanMeshVertices()
         if (verts == null || verts.isEmpty()) {
@@ -1036,6 +1212,13 @@ class ScanRenderer(
     }
 
     private fun publishStats(tracking: Boolean, capturing: Boolean) {
+        // Compose only needs a few updates per second; posting at 60 Hz
+        // caused a main-thread recomposition every GL frame.
+        val now = SystemClock.uptimeMillis()
+        if (now - lastStatsMs < STATS_INTERVAL_MS) {
+            return
+        }
+        lastStatsMs = now
         val stats = CamlidarCapture.scanStats()
         if (stats != null) {
             postStats(stats[0], stats[1], stats[2], stats[3], tracking, capturing, rawDepthMode)
@@ -1278,6 +1461,12 @@ class ScanRenderer(
         private const val KEYFRAME_MIN_ROTATION_RAD = 1.0 * Math.PI / 180.0
         private const val KEYFRAME_MIN_TRANSLATION_SQ = 0.01 * 0.01
         private const val KEYFRAME_MAX_SKIP = 12
+
+        // UI polling cadence: stats and the preview mesh refresh at 4 Hz,
+        // the working-distance guidance every 15 depth frames (~2 Hz).
+        private const val STATS_INTERVAL_MS = 250L
+        private const val PREVIEW_INTERVAL_MS = 250L
+        private const val DISTANCE_INTERVAL_FRAMES = 15
 
         // Status budget: after this many fresh-session attempts the error
         // stays on screen (with "stopped") and retries stop until a

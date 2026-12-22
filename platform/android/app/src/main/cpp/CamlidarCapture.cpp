@@ -12,6 +12,7 @@
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
 #include "camlidar/capture/MeshEdit.h"
+#include "camlidar/capture/ScanProfile.h"
 #include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
@@ -30,6 +31,15 @@ namespace {
 camlidar::capture::FusionStage* g_fusion = nullptr;
 std::mutex g_fusion_mutex;
 camlidar::capture::FusionOptions g_options{};
+
+// v0.1.29 scan profile: the selected object class/lighting plus the
+// resolved tuning every stage is built from. g_profile is always consistent
+// (make_scan_profile sanitizes); g_options/g_filter_config/... are its
+// projection into the live session.
+camlidar::capture::ScanProfileRequest g_profile_request{};
+camlidar::capture::ScanProfile g_profile =
+    camlidar::capture::make_scan_profile(g_profile_request);
+camlidar::capture::ObjectMaskConfig g_object_mask_config{};
 
 // F2.8 depth preprocessing: frames enter the filter first (CDF3), the
 // emitted CDF2 feeds the turntable stage (pose rewrite, no-op unless
@@ -180,15 +190,27 @@ camlidar::Error refresh_edited_cache_locked() {
     return camlidar::Error{};
 }
 
+// Ceiling the profile allows: "big scene" 8 m, "small object" 1 m. The
+// sphere hook below narrows it further but never widens it past the profile,
+// so a small-object scan cannot pull the whole room back in through the far
+// side of a large clip sphere.
+double profile_max_depth_m() {
+    const float configured = g_options.max_depth;
+    if (configured > 0.0f && configured < kAppMaxDepthM) {
+        return static_cast<double>(configured);
+    }
+    return static_cast<double>(kAppMaxDepthM);
+}
+
 // Updates the per-frame range ceiling from the volume sphere (F5.6
-// [F2.8]): max_dist = dist(camera, center) + radius + margin, clamped to
-// the app ceiling. Disabled volume restores the plain ceiling. Callers
-// hold g_fusion_mutex.
+// [F2.8]): min(profile ceiling, dist(camera, center) + radius + margin).
+// Disabled volume restores the plain profile ceiling. Callers hold
+// g_fusion_mutex.
 void update_filter_max_dist_locked() {
     if (g_filter == nullptr) {
         return;
     }
-    double max_dist = static_cast<double>(kAppMaxDepthM);
+    double max_dist = profile_max_depth_m();
     if (g_volume.enabled) {
         // The pose is not known here (it arrives per frame): use the sphere
         // center distance plus radius from the origin as a conservative
@@ -196,7 +218,11 @@ void update_filter_max_dist_locked() {
         const double d0 = std::sqrt(g_volume.center[0] * g_volume.center[0] +
                                     g_volume.center[1] * g_volume.center[1] +
                                     g_volume.center[2] * g_volume.center[2]);
-        max_dist = d0 + g_volume.radius + kVolumeMaxDistMarginM;
+        const double volume_dist =
+            d0 + g_volume.radius + kVolumeMaxDistMarginM;
+        if (volume_dist < max_dist) {
+            max_dist = volume_dist;
+        }
     }
     if (max_dist < static_cast<double>(g_filter->config().min_dist)) {
         max_dist = static_cast<double>(g_filter->config().min_dist) + 0.01;
@@ -210,13 +236,16 @@ void update_filter_max_dist_for_pose_locked(
     if (g_filter == nullptr) {
         return;
     }
-    double max_dist = static_cast<double>(kAppMaxDepthM);
+    double max_dist = profile_max_depth_m();
     if (g_volume.enabled) {
         const double dx = g_volume.center[0] - camera_translation.x();
         const double dy = g_volume.center[1] - camera_translation.y();
         const double dz = g_volume.center[2] - camera_translation.z();
-        max_dist = std::sqrt(dx * dx + dy * dy + dz * dz) + g_volume.radius +
-                   kVolumeMaxDistMarginM;
+        const double volume_dist = std::sqrt(dx * dx + dy * dy + dz * dz) +
+                                   g_volume.radius + kVolumeMaxDistMarginM;
+        if (volume_dist < max_dist) {
+            max_dist = volume_dist;
+        }
     }
     if (max_dist < static_cast<double>(g_filter->config().min_dist)) {
         max_dist = static_cast<double>(g_filter->config().min_dist) + 0.01;
@@ -252,6 +281,146 @@ jint ok() {
     return 0;
 }
 
+// Projects the resolved profile into the live-session globals. The turntable
+// enabled flag is a user toggle, not a profile field: keep it across profile
+// changes. Callers hold g_fusion_mutex.
+void apply_profile_globals_locked() {
+    g_options = g_profile.fusion;
+    g_filter_config = g_profile.filter;
+    g_object_mask_config = g_profile.mask;
+    camlidar::capture::TurntableConfig turntable = g_profile.turntable;
+    turntable.enabled = g_turntable_config.enabled;
+    g_turntable_config = turntable;
+    update_cleanup_center_locked();
+}
+
+// Cheap profile fields that do not change the TSDF lattice: the depth
+// filter, the extraction gate, cleanup and object-mask tolerances can all be
+// replaced on the live session. Voxel size and the depth window cannot.
+// Callers hold g_fusion_mutex.
+void apply_profile_live_locked() {
+    if (g_filter != nullptr) {
+        (void)g_filter->set_config(g_filter_config);
+    }
+    if (g_turntable != nullptr) {
+        g_turntable->set_config(g_turntable_config);
+    }
+    if (g_fusion != nullptr) {
+        g_fusion->set_object_mask_config(g_object_mask_config);
+        g_fusion->set_min_observation_count(g_options.min_observation_count);
+    }
+    update_filter_max_dist_locked();
+}
+
+// [resolved size, min distance mm, max distance mm, target mm, volume
+// radius mm, voxel mm, requested size, requested lighting] for the platform
+// guidance line and for restoring the UI after a screen re-entry (the native
+// session outlives the Compose screen). Callers hold g_fusion_mutex.
+jlongArray profile_info_array(JNIEnv* env) {
+    const auto mm = [](float meters) {
+        return static_cast<jlong>(std::lround(static_cast<double>(meters) * 1000.0));
+    };
+    const jlong info[8] = {
+        static_cast<jlong>(static_cast<int>(g_profile.resolved)),
+        mm(g_profile.distance.min_m),
+        mm(g_profile.distance.max_m),
+        mm(g_profile.distance.target_m),
+        mm(g_profile.volume_radius_m),
+        mm(g_profile.voxel_size_m),
+        static_cast<jlong>(static_cast<int>(g_profile_request.size)),
+        static_cast<jlong>(static_cast<int>(g_profile_request.lighting)),
+    };
+    jlongArray out = env->NewLongArray(8);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    env->SetLongArrayRegion(out, 0, 8, info);
+    return out;
+}
+
+// Rebuilds the whole session from the stored frames with the current
+// globals. Used by scanReprocess and by a profile change that moves the TSDF
+// lattice (voxel size / depth window). Callers hold g_fusion_mutex.
+jint rebuild_session_locked() {
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 4});
+    }
+    // A replay needs the stored frames. If the 200 MiB buffer overflowed, a
+    // rebuild would silently replace a non-empty cloud with a partial one;
+    // refuse instead (the UI offers the raw scan as-is).
+    if (g_frames_dropped != 0 && g_fusion->frames_fused() != 0) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 6});
+    }
+    auto* neu = new (std::nothrow) camlidar::capture::FusionStage(g_options);
+    if (neu == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 3});
+    }
+    neu->set_object_mask_config(g_object_mask_config);
+    auto* neu_filter =
+        new (std::nothrow) camlidar::capture::DepthFilterStage(g_filter_config);
+    if (neu_filter == nullptr) {
+        delete neu;
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 4});
+    }
+    auto* neu_turntable =
+        new (std::nothrow) camlidar::capture::TurntableStage(g_turntable_config);
+    if (neu_turntable == nullptr) {
+        delete neu;
+        delete neu_filter;
+        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 5});
+    }
+    auto clip = neu->set_volume_clip(g_volume);
+    if (!clip) {
+        delete neu;
+        delete neu_filter;
+        delete neu_turntable;
+        return error_code(clip.error());
+    }
+    if (g_object_seed.has_value()) {
+        neu->set_object_seed(*g_object_seed);
+    }
+    delete g_filter;
+    g_filter = neu_filter;
+    delete g_turntable;
+    g_turntable = neu_turntable;
+    delete g_fusion;
+    g_fusion = neu;
+    for (const auto& frame : g_frames) {
+        // Replay through the depth filter and turntable exactly like live
+        // capture.
+        auto status = g_filter->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(frame.data()),
+            frame.size(),
+            0,
+            1,
+        });
+        if (!status) {
+            return error_code(status.error());
+        }
+        auto turned = g_turntable->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
+            g_filter->filtered_bytes().size(),
+            0,
+            1,
+        });
+        if (!turned) {
+            return error_code(turned.error());
+        }
+        static_cast<void>(g_filter->take_filtered_bytes());
+        auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
+            reinterpret_cast<const std::byte*>(g_turntable->output().data()),
+            g_turntable->output().size(),
+            0,
+            1,
+        });
+        if (!fused) {
+            return error_code(fused.error());
+        }
+        static_cast<void>(g_turntable->take_output());
+    }
+    return ok();
+}
+
 }  // namespace
 
 extern "C" {
@@ -269,54 +438,12 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
             static_cast<std::uint64_t>(total_ram_bytes));
     }
 
-    // Depth validity window mirrors ARCore guidance (developer guide):
-    // 0.3..8.0 m keeps depth-from-motion noise out of the mesh. max_depth_step
-    // is legacy (v0.1.17 screen-space meshing); the TSDF integration ignores
-    // it, kept for compatibility.
-    camlidar::capture::FusionOptions options;
-    options.min_depth = 0.3f;
-    options.max_depth = kAppMaxDepthM;
-    options.max_depth_step = 0.35f;
-    // TSDF voxel size: 8 mm. A 64 mm cube of mesh detail; ~2 mm surface
-    // accuracy from multi-view averaging. Fits the memory budget: a full
-    // 1 m^3 scan sphere is ~2M observed voxels (~12 MB sdf+weight).
-    options.voxel_size = 0.008f;
-    // Extraction gate: a surface cell meshes only after 8 integrating rays
-    // observed every corner (RC2). Replaces the old weight>=25 peripheral
-    // gate: the observation count is the real number of measurements, not
-    // a confidence proxy.
-    options.min_observation_count = 8;
-    // F2.9 cleanup, every step on for the live build. The components step
-    // keeps the mesh piece holding the scan sphere center; outliers drop
-    // vertices 2 sigma past the mean neighbour distance; fins/shells remove
-    // the screen-space meshing artifacts; smoothing runs 2 masked passes.
-    options.cleanup.components_enabled = true;
-    options.cleanup.center[0] = g_volume.center[0];
-    options.cleanup.center[1] = g_volume.center[1];
-    options.cleanup.center[2] = g_volume.center[2];
-    options.cleanup.min_component_area = 0.0005;
-    options.cleanup.outliers_enabled = true;
-    options.cleanup.outlier_neighbors = 16;
-    options.cleanup.outlier_sigma_factor = 2.0;
-    options.cleanup.fins_enabled = true;
-    options.cleanup.max_aspect_ratio = 20.0;
-    options.cleanup.shells_enabled = true;
-    options.cleanup.min_shell_thickness = 0.002;
-    // Small-hole fill: TSDF voxel drops leave a lattice of sub-decimeter
-    // boundary loops; merged drop clusters routinely exceed 64 edges and
-    // stayed open (dark see-through blobs), 128 caps a patch at ~1 m
-    // perimeter while the interior-hole gate still rejects silhouettes.
-    options.cleanup.holes_enabled = true;
-    options.cleanup.max_hole_boundary_edges = 128;
-    options.cleanup.smoothing_enabled = true;
-    options.cleanup.smoothing_iterations = 2;
-    options.cleanup.max_dihedral_deg = 60.0;
-    g_options = options;
-    update_cleanup_center_locked();
-    // F2.8 temporal median (opt-in): the live laptop scan came out mushy
-    // under depth-from-motion noise; averaging 3 raw frames cancels the
-    // flicker. Bypassed above 0.5 m/s so fast pans stay responsive.
-    g_filter_config.temporal_median_enabled = true;
+    // v0.1.29: every stage is built from the resolved scan profile (Auto /
+    // Small / Medium / Large + lighting). Defaults are Auto -> Medium:
+    // 8 mm voxels, 2.5 m ceiling, 0.6 m auto-centre sphere. Kotlin resolves
+    // Auto from the measured working distance before the first fused frame.
+    apply_profile_globals_locked();
+    const camlidar::capture::FusionOptions options = g_options;
     clear_stored_frames();
     reset_mesh_edit_locked();
     if (g_filter != nullptr) {
@@ -349,6 +476,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
         g_fusion = nullptr;
         return error_code(clip.error());
     }
+    g_fusion->set_object_mask_config(g_object_mask_config);
     apply_object_seed_locked();
     g_max_cloud_points = 0;
     const std::uint64_t budget =
@@ -469,9 +597,15 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     return ok();
 }
 
-// [frames_fused, point_count, triangle_count, gate share permille] or null
+// [frames_fused, mesh vertices, mesh triangles, gate share permille] or null
 // before scanStart. Gate share = surface cells the RC2 observation gate
 // suppressed, permille of all observed cells (the meshing candidate set).
+//
+// The counts come from the LAST extraction. Calling point_count() here made
+// every stats poll re-run marching tetrahedra over the whole volume once a
+// frame landed; the Android loop polls stats every GL frame, so that was the
+// dominant CPU/thermal cost of a scan. Extraction now happens only on the
+// throttled preview refresh / export; these numbers update then.
 JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
@@ -486,8 +620,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
             : 0;
     const jlong stats[4] = {
         static_cast<jlong>(g_fusion->frames_fused()),
-        static_cast<jlong>(g_fusion->point_count()),
-        static_cast<jlong>(g_fusion->triangle_count()),
+        static_cast<jlong>(g_fusion->cached_vertex_count()),
+        static_cast<jlong>(g_fusion->cached_triangle_count()),
         gate_permille,
     };
     jlongArray out = env->NewLongArray(4);
@@ -606,6 +740,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanMeshEditInfo(JNIEnv* env,
         info[5] = static_cast<jlong>(g_edited_indices.size() / 3);
     }
     jlongArray out = env->NewLongArray(6);
+    if (out == nullptr) {
+        return nullptr;
+    }
     env->SetLongArrayRegion(out, 0, 6, info);
     return out;
 }
@@ -755,6 +892,14 @@ Java_ru_camlidar_app_CamlidarCapture_scanFramesStored(JNIEnv* /*env*/, jobject /
     return static_cast<jlong>(g_frames.size());
 }
 
+// Frames the 200 MiB replay buffer refused. Non-zero means stored frames are
+// only a prefix of the scan and a rebuild would produce a sparser cloud.
+JNIEXPORT jlong JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanFramesDropped(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    return static_cast<jlong>(g_frames_dropped);
+}
+
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanSetObjectSeed(JNIEnv* /*env*/, jobject /*thiz*/,
                                                        jdouble sx, jdouble sy,
@@ -789,74 +934,90 @@ Java_ru_camlidar_app_CamlidarCapture_scanClearObjectSeed(JNIEnv* /*env*/, jobjec
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanReprocess(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
-    if (g_fusion == nullptr) {
-        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 4});
+    return rebuild_session_locked();
+}
+
+// Applies a scan profile: object class (0 auto, 1 small, 2 medium, 3 large),
+// lighting (0 normal, 1 low), measured median distance in meters. [rebuild]
+// forces a fresh TSDF session; the JNI also rebuilds by itself when the
+// profile moves the voxel lattice or the depth window, because those are
+// fixed for the lifetime of a FusionStage. Returns
+// [resolved, min_mm, max_mm, target_mm, volume_radius_mm, voxel_mm,
+// requested_size, requested_lighting] or null on invalid arguments / a failed
+// replay (scanGetLastError carries the code).
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetProfile(JNIEnv* env, jobject /*thiz*/,
+                                                    jint size, jint lighting,
+                                                    jfloat distance_m,
+                                                    jboolean rebuild) {
+    camlidar::capture::ScanObjectSize object_size;
+    camlidar::capture::ScanLighting light;
+    if (!camlidar::capture::scan_object_size_from_int(size, &object_size) ||
+        !camlidar::capture::scan_lighting_from_int(lighting, &light)) {
+        (void)error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 8});
+        return nullptr;
     }
-    auto* neu = new (std::nothrow) camlidar::capture::FusionStage(g_options);
-    if (neu == nullptr) {
-        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 3});
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    camlidar::capture::ScanProfileRequest request;
+    request.size = object_size;
+    request.lighting = light;
+    request.distance_m = std::isfinite(distance_m) ? distance_m : 0.0f;
+    const camlidar::capture::ScanProfile next =
+        camlidar::capture::make_scan_profile(request);
+
+    const bool lattice_moved =
+        std::fabs(next.voxel_size_m - g_options.voxel_size) > 1e-6f ||
+        std::fabs(next.fusion.min_depth - g_options.min_depth) > 1e-6f ||
+        std::fabs(next.fusion.max_depth - g_options.max_depth) > 1e-6f;
+    const bool needs_rebuild =
+        g_fusion != nullptr && (rebuild == JNI_TRUE || lattice_moved);
+    // Refuse a lattice change when the replay buffer overflowed: rebuilding
+    // from a partial stream would replace a good cloud with a worse one.
+    if (needs_rebuild && g_frames_dropped != 0 && g_fusion->frames_fused() != 0) {
+        (void)error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 9});
+        return nullptr;
     }
-    auto* neu_filter = new (std::nothrow) camlidar::capture::DepthFilterStage(g_filter_config);
-    if (neu_filter == nullptr) {
-        delete neu;
-        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 4});
-    }
-    auto* neu_turntable = new (std::nothrow) camlidar::capture::TurntableStage(g_turntable_config);
-    if (neu_turntable == nullptr) {
-        delete neu;
-        delete neu_filter;
-        return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 5});
-    }
-    auto clip = neu->set_volume_clip(g_volume);
-    if (!clip) {
-        delete neu;
-        delete neu_filter;
-        delete neu_turntable;
-        return error_code(clip.error());
-    }
-    if (g_object_seed.has_value()) {
-        neu->set_object_seed(*g_object_seed);
-    }
-    delete g_filter;
-    g_filter = neu_filter;
-    delete g_turntable;
-    g_turntable = neu_turntable;
-    delete g_fusion;
-    g_fusion = neu;
-    for (const auto& frame : g_frames) {
-        // Replay through the depth filter and turntable exactly like live
-        // capture.
-        auto status = g_filter->process_chunk(camlidar::pipeline::ChunkView{
-            reinterpret_cast<const std::byte*>(frame.data()),
-            frame.size(),
-            0,
-            1,
-        });
-        if (!status) {
-            return error_code(status.error());
+
+    const camlidar::capture::ScanProfileRequest old_request = g_profile_request;
+    const camlidar::capture::ScanProfile old_profile = g_profile;
+    const double old_volume_radius = g_volume.radius;
+    auto* const old_fusion = g_fusion;
+
+    g_profile_request = request;
+    g_profile = next;
+    apply_profile_globals_locked();
+    if (needs_rebuild) {
+        // The replay must already see the preset sphere: shrinking it after
+        // the rebuild would leave the old, wider cloud in the volume.
+        if (g_volume.enabled) {
+            g_volume.radius = static_cast<double>(g_profile.volume_radius_m);
         }
-        auto turned = g_turntable->process_chunk(camlidar::pipeline::ChunkView{
-            reinterpret_cast<const std::byte*>(g_filter->filtered_bytes().data()),
-            g_filter->filtered_bytes().size(),
-            0,
-            1,
-        });
-        if (!turned) {
-            return error_code(turned.error());
+        const jint rc = rebuild_session_locked();
+        if (rc != 0) {
+            // Allocation failed before the old stages were swapped out:
+            // restore the globals so profile info still matches the live
+            // session. A failed replay leaves the new (partial) session in
+            // place, and the new profile correctly describes it.
+            if (g_fusion == old_fusion) {
+                g_profile_request = old_request;
+                g_profile = old_profile;
+                g_volume.radius = old_volume_radius;
+                apply_profile_globals_locked();
+            }
+            return nullptr;
         }
-        static_cast<void>(g_filter->take_filtered_bytes());
-        auto fused = g_fusion->process_chunk(camlidar::pipeline::ChunkView{
-            reinterpret_cast<const std::byte*>(g_turntable->output().data()),
-            g_turntable->output().size(),
-            0,
-            1,
-        });
-        if (!fused) {
-            return error_code(fused.error());
-        }
-        static_cast<void>(g_turntable->take_output());
+    } else {
+        apply_profile_live_locked();
     }
-    return ok();
+    return profile_info_array(env);
+}
+
+// Current profile info without changing anything; same layout as
+// scanSetProfile's return value.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanProfileInfo(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    return profile_info_array(env);
 }
 
 // Enables/disables the turntable mode from the next frame. The stored

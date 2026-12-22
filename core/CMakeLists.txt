@@ -21,6 +21,7 @@ add_library(camlidar_core STATIC
     src/TurntableStage.cpp
     src/MeshCleanup.cpp
     src/MeshEdit.cpp
+    src/ScanProfile.cpp
 )
 
 if(WIN32)

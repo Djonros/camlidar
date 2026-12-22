@@ -22,6 +22,7 @@ add_executable(camlidar_core_tests
     test_turntable.cpp
     test_mesh_cleanup.cpp
     test_mesh_edit.cpp
+    test_scan_profile.cpp
 )
 
 target_include_directories(camlidar_core_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/doctest)

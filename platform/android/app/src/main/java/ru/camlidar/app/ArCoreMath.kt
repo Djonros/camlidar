@@ -106,25 +106,29 @@ object ArCoreMath {
         val x1 = (2 * w) / 3
         val y0 = h / 3
         val y1 = (2 * h) / 3
-        val values = ArrayList<Int>()
+        // Primitive buffer + length: an ArrayList<Int> boxes ~35k values per
+        // call, and this runs next to the fusion loop.
+        val values = IntArray((x1 - x0) * (y1 - y0))
+        var count = 0
         var y = y0
         while (y < y1) {
             var x = x0
             while (x < x1) {
                 val mm = depthMm[y * w + x]
                 if (mm > 0) {
-                    values.add(mm)
+                    values[count] = mm
+                    count++
                 }
                 x++
             }
             y++
         }
-        if (values.isEmpty()) {
+        if (count == 0) {
             return 0.0
         }
-        values.sort()
-        val mid = values.size / 2
-        return if (values.size % 2 == 0) {
+        java.util.Arrays.sort(values, 0, count)
+        val mid = count / 2
+        return if (count % 2 == 0) {
             (values[mid - 1].toDouble() + values[mid].toDouble()) * 0.5
         } else {
             values[mid].toDouble()

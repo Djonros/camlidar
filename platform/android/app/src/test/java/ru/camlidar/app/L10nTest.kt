@@ -89,6 +89,56 @@ class L10nTest {
     }
 
     @Test
+    fun scanProfileStringsMirrorInBothLanguages() {
+        val en = L10n.strings(L10n.Lang.EN)
+        val ru = L10n.strings(L10n.Lang.RU)
+        // Preset names are product wording: pin them so a refactor cannot
+        // silently rename the UI row.
+        assertEquals("object:", en.scanProfileTitle)
+        assertEquals("объект:", ru.scanProfileTitle)
+        assertEquals("Auto", en.scanProfileAuto)
+        assertEquals("Авто", ru.scanProfileAuto)
+        assertEquals("Small", en.scanProfileSmall)
+        assertEquals("Малый", ru.scanProfileSmall)
+        assertEquals("Medium", en.scanProfileMedium)
+        assertEquals("Средний", ru.scanProfileMedium)
+        assertEquals("Large", en.scanProfileLarge)
+        assertEquals("Крупный", ru.scanProfileLarge)
+        assertEquals("auto: Medium", L10n.sub(en.scanProfileResolvedAuto, "Medium"))
+        assertEquals("авто: Средний", L10n.sub(ru.scanProfileResolvedAuto, "Средний"))
+        assertTrue(en.scanProfileApplying.contains("replaying"))
+        assertTrue(ru.scanProfileApplying.contains("пересчитыв"))
+        assertEquals("profile applied", en.scanProfileApplied)
+        assertEquals("профиль применён", ru.scanProfileApplied)
+        assertEquals("could not apply the scan profile", en.scanProfileFailed)
+        assertEquals("не удалось применить профиль", ru.scanProfileFailed)
+        assertEquals("Low light", en.scanLightingLow)
+        assertEquals("Мало света", ru.scanLightingLow)
+        assertTrue(en.scanLightingHint.contains("confidence"))
+        assertTrue(ru.scanLightingHint.contains("уверенности"))
+
+        // The guidance line has four slots in both languages; the numbers are
+        // formatted with Locale.US in ScanScreen, so the pinned sample keeps
+        // decimal points even in the RU mirror.
+        assertEquals(4, en.scanDistanceLine.split("%s").size - 1)
+        assertEquals(4, ru.scanDistanceLine.split("%s").size - 1)
+        assertEquals(
+            "distance: 0.70 m · ok (0.30-1.50 m)",
+            L10n.sub4(en.scanDistanceLine, "0.70", "ok", "0.30", "1.50"),
+        )
+        assertEquals(
+            "дистанция: 0.70 м · норма (0.30–1.50 м)",
+            L10n.sub4(ru.scanDistanceLine, "0.70", "норма", "0.30", "1.50"),
+        )
+        assertEquals("closer", en.scanDistanceNear)
+        assertEquals("ближе", ru.scanDistanceNear)
+        assertEquals("farther", en.scanDistanceFar)
+        assertEquals("дальше", ru.scanDistanceFar)
+        assertEquals("no data", en.scanDistanceUnknown)
+        assertEquals("нет данных", ru.scanDistanceUnknown)
+    }
+
+    @Test
     fun exportPreparingStringMirrorsInBothLanguages() {
         val en = L10n.strings(L10n.Lang.EN)
         val ru = L10n.strings(L10n.Lang.RU)

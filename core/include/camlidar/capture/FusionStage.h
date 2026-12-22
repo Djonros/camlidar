@@ -89,6 +89,23 @@ public:
     }
     [[nodiscard]] const MeshCleanupConfig& cleanup() const noexcept { return options_.cleanup; }
 
+    // Extraction gate (SurfaceExtractorConfig::min_observation_count).
+    // Applies from the next extraction; 0 is clamped to 1.
+    void set_min_observation_count(std::uint32_t count) noexcept {
+        options_.min_observation_count = count == 0 ? 1 : count;
+        extracted_valid_ = false;
+    }
+    [[nodiscard]] std::uint32_t min_observation_count() const noexcept {
+        return options_.min_observation_count;
+    }
+
+    // Object-mask tolerances (ScanProfile). Applies from the next frame;
+    // invalid values fall back to ObjectMaskConfig defaults.
+    void set_object_mask_config(ObjectMaskConfig config) noexcept;
+    [[nodiscard]] const ObjectMaskConfig& object_mask_config() const noexcept {
+        return object_mask_config_;
+    }
+
     [[nodiscard]] std::uint32_t stage_type_id() const noexcept override {
         return kStageTypeId;
     }
@@ -101,6 +118,18 @@ public:
 
     // Frame counter (monotonic; feeds the edited-mesh cache revision key).
     [[nodiscard]] std::uint32_t frames_fused() const noexcept { return frames_fused_; }
+
+    // Counts from the LAST extraction, without triggering a new one. The
+    // platform polls stats every GL frame; routing that poll through
+    // point_count()/triangle_count() re-ran marching tetrahedra over the
+    // whole volume whenever a frame landed. These stay 0 until the first
+    // extraction (preview refresh / export).
+    [[nodiscard]] std::size_t cached_vertex_count() const noexcept {
+        return cached_vertex_count_;
+    }
+    [[nodiscard]] std::size_t cached_triangle_count() const noexcept {
+        return cached_triangle_count_;
+    }
 
     // TSDF volume block count (memory accounting: one block is
     // 4096 voxels x (4 B sdf + 2 B weight) = 24 KiB).
@@ -179,6 +208,9 @@ private:
     std::uint32_t extracted_for_frames_ = 0;
     bool extracted_valid_ = false;
     geometry::Mesh extracted_mesh_;
+    // Counts of extracted_mesh_ (pre-cleanup, i.e. the preview mesh).
+    std::size_t cached_vertex_count_ = 0;
+    std::size_t cached_triangle_count_ = 0;
     SurfaceExtractorStats gate_stats_{};
     std::vector<double> points_;
     std::vector<double> normals_;

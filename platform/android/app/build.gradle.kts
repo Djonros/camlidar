@@ -44,7 +44,7 @@ android {
         minSdk = 29          // Android 10 per product requirements
         targetSdk = 34
         versionCode = 29
-        versionName = "0.1.28"
+        versionName = "0.1.29"
 
         ndk {
             // LiDAR does not exist on Android; arm64-v8a covers target devices.
