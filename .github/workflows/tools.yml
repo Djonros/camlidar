@@ -119,6 +119,7 @@ jobs:
         run: |
           python -c "
           import hashlib
+          from pathlib import Path
           h = hashlib.sha256(open('fixture.cmlscan','rb').read()).hexdigest()
           golden = Path('tools/test_fixture.sha256').read_text().split()[0]
           assert h == golden, f'fixture hash drifted: {h} != {golden}'
