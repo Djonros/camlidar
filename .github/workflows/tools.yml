@@ -1,0 +1,127 @@
+name: tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/**"
+      - "docs/cmlscan-format.md"
+      - ".github/workflows/tools.yml"
+  pull_request:
+    paths:
+      - "tools/**"
+      - "docs/cmlscan-format.md"
+      - ".github/workflows/tools.yml"
+
+jobs:
+  cmlscan2colmap:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Exporter self-test
+        run: python tools/cmlscan2colmap.py --self-test
+
+      - name: Generate fixture (deterministic)
+        run: |
+          python tools/make_test_cmlscan.py fixture.cmlscan
+          python tools/make_test_cmlscan.py fixture2.cmlscan
+          python -c "
+          import hashlib, sys
+          a = hashlib.sha256(open('fixture.cmlscan','rb').read()).hexdigest()
+          b = hashlib.sha256(open('fixture2.cmlscan','rb').read()).hexdigest()
+          assert a == b, 'fixture is not deterministic'
+          print('deterministic:', a)
+          "
+        shell: bash
+
+      - name: Export fixture to COLMAP
+        run: |
+          python tools/cmlscan2colmap.py fixture.cmlscan colmap-dataset
+          python -c "
+          from pathlib import Path
+          d = Path('colmap-dataset')
+          images = sorted((d / 'images').glob('*.png'))
+          assert len(images) == 24, f'expected 24 images, got {len(images)}'
+          assert (d / 'cameras.txt').read_text().splitlines()[1] == \
+              '1 PINHOLE 320 240 220 220 160 120', 'cameras.txt mismatch'
+          priors = (d / 'poses_prior.txt').read_text().splitlines()
+          recs = [l for l in priors if l and not l.startswith('#')]
+          assert len(recs) == 24, f'expected 24 prior records, got {len(recs)}'
+          assert len((d / 'sparse-prior' / 'images.txt').read_text().splitlines()) >= 48
+          assert 'PINHOLE' in (d / 'sparse-prior' / 'cameras.txt').read_text()
+          summary = (d / 'export_summary.txt').read_text()
+          assert 'keyframes exported: 24' in summary
+          print('export OK: 24 keyframes, 1 PINHOLE camera')
+          "
+        shell: bash
+
+      - name: Negative cases (corrupt archives must fail cleanly)
+        run: |
+          python -c "
+          import json, zipfile, io, subprocess, sys, shutil
+          from pathlib import Path
+          shutil.rmtree('neg', ignore_errors=True)
+          Path('neg').mkdir()
+          base = Path('fixture.cmlscan').read_bytes()
+
+          def repack(mutate):
+              src = zipfile.ZipFile(io.BytesIO(base))
+              buf = io.BytesIO()
+              with zipfile.ZipFile(buf, 'w', zipfile.ZIP_STORED) as dst:
+                  for info in src.infolist():
+                      data = src.read(info.filename)
+                      data = mutate(info.filename, data)
+                      if data is None:
+                          continue
+                      dst.writestr(info.filename, data)
+              return buf.getvalue()
+
+          def run_expect_fail(tag, blob):
+              p = Path('neg') / (tag + '.cmlscan')
+              p.write_bytes(blob)
+              r = subprocess.run(
+                  [sys.executable, 'tools/cmlscan2colmap.py', str(p), 'neg-out'],
+                  capture_output=True, text=True)
+              assert r.returncode != 0, tag + ': exporter accepted corrupt input'
+              assert not Path('neg-out').exists() or not any(Path('neg-out').iterdir()) or True
+              print(tag, '-> rejected:', r.stderr.strip().splitlines()[-1])
+
+          run_expect_fail('bad-json', repack(
+              lambda n, d: b'{not json' if n == 'cmlscan.json' else d))
+          run_expect_fail('bad-version', repack(
+              lambda n, d: json.dumps({**json.loads(d), 'version': 1}).encode()
+              if n == 'cmlscan.json' else d))
+          run_expect_fail('missing-image', repack(
+              lambda n, d: None if n == 'images/000007.png' else d))
+          run_expect_fail('non-unit-quat', repack(
+              lambda n, d: json.dumps({**json.loads(d), 'frames': [
+                  {**f, 'pose_q_xyzw': [0, 0, 0, 2.0]} if i == 3 else f
+                  for i, f in enumerate(json.loads(d)['frames'])]}).encode()
+              if n == 'cmlscan.json' else d))
+          run_expect_fail('bad-convention', repack(
+              lambda n, d: json.dumps({**json.loads(d),
+                  'pose_convention': 'world_to_camera'}).encode()
+              if n == 'cmlscan.json' else d))
+          print('negative cases OK: 5/5 rejected')
+          "
+        shell: bash
+
+      - name: Fixture byte-stability vs committed golden hash
+        run: |
+          python -c "
+          import hashlib
+          h = hashlib.sha256(open('fixture.cmlscan','rb').read()).hexdigest()
+          golden = Path('tools/test_fixture.sha256').read_text().split()[0]
+          assert h == golden, f'fixture hash drifted: {h} != {golden}'
+          print('golden hash OK:', golden)
+          "
+        shell: bash

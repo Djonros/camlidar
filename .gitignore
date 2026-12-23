@@ -10,6 +10,11 @@ out/
 *.dll
 *.so
 
+# Python
+__pycache__/
+*.pyc
+
+
 # IDE
 .vs/
 .vscode/
