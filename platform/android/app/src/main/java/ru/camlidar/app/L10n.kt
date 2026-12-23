@@ -206,7 +206,7 @@ object L10n {
             scanTrackingOk = "трекинг: активен — медленно обходите объект",
             scanTrackingLost = "трекинг потерян — двигайте телефон плавно",
             scanStatsLine = "кадров: %s, точек: %s, треугольников: %s, глубина: %s",
-            scanGateLine = "снято шумовым фильтром: %s‰ (≈%s%%)",
+            scanGateLine = "снято шумовым фильтром: %s‰ (≈%s%)",
             scanDepthRaw = "raw",
             scanDepthAuto = "auto",
             scanReset = "Сбросить скан",
