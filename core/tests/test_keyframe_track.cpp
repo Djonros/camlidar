@@ -13,6 +13,7 @@
 #include "camlidar/capture/KeyframeTrack.h"
 
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "doctest.h"
