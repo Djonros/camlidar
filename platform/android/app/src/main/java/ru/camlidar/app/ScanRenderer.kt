@@ -1,6 +1,7 @@
 package ru.camlidar.app
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.Image
 import android.opengl.GLES11Ext
 import android.opengl.GLES20

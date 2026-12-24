@@ -181,31 +181,6 @@ fun ScanScreen(
         }
     }
 
-    // P1: writes the v1 keyframe track as a standalone .cmlscan (JSON +
-    // track/*), no license gate (priors are a research artifact, not a
-    // mesh export). Same SAF flow.
-    fun exportCmlscanAsync() {
-        if (exporting) {
-            return
-        }
-        exporting = true
-        status = s.scanExportPreparing
-        scope.launch(Dispatchers.IO) {
-            val tmp = File(context.cacheDir, "camlidar-scan.cmlscan")
-            val rc = renderer.exportKeyframeTrack(tmp.absolutePath.toByteArray(Charsets.UTF_8))
-            scope.launch(Dispatchers.Main) {
-                exporting = false
-                when (rc) {
-                    CamlidarJni.ERR_OK -> {
-                        pendingExportFile = tmp
-                        saveLauncher.launch("camlidar-scan.cmlscan")
-                    }
-                    else -> status = s.scanExportFailed
-                }
-            }
-        }
-    }
-
     val renderer = remember {
         ScanRenderer(
             context = context,
@@ -237,6 +212,32 @@ fun ScanScreen(
             onProfileInfo = { info -> applyProfileInfo(info) },
         )
     }
+
+    // P1: writes the v1 keyframe track as a standalone .cmlscan (JSON +
+    // track/*), no license gate (priors are a research artifact, not a
+    // mesh export). Same SAF flow.
+    fun exportCmlscanAsync() {
+        if (exporting) {
+            return
+        }
+        exporting = true
+        status = s.scanExportPreparing
+        scope.launch(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, "camlidar-scan.cmlscan")
+            val rc = renderer.exportKeyframeTrack(tmp.absolutePath.toByteArray(Charsets.UTF_8))
+            scope.launch(Dispatchers.Main) {
+                exporting = false
+                when (rc) {
+                    CamlidarJni.ERR_OK -> {
+                        pendingExportFile = tmp
+                        saveLauncher.launch("camlidar-scan.cmlscan")
+                    }
+                    else -> status = s.scanExportFailed
+                }
+            }
+        }
+    }
+
     // The renderer may already hold a profile from an earlier scan (screen
     // re-entry); mirror it into the UI instead of showing defaults.
     LaunchedEffect(renderer) {
