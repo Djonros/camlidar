@@ -120,6 +120,31 @@ class ScanRenderer(
     private var confidenceBytes: ByteArray = ByteArray(0)
     private var lastDepthMm: IntArray = IntArray(0)
 
+    // P1 keyframe-RGB track state. The gate mirrors the fusion keyframe
+    // gate (1 deg / 1 cm, same KEYFRAME_* constants) but tracks the last
+    // KEYFRAME (not fused frame) independently: the track and the TSDF
+    // gate must admit the same events for the spec's "same keyframes"
+    // rule, while turntable mode skips the track (the camera pose is
+    // frozen, RGB frames would be duplicates).
+    // GL thread writes the decision; the writer thread consumes the
+    // encoded payload through the queue.
+    @Volatile private var keyframeTrackEnabled = false
+    private var lastKeyframePose = DoubleArray(0)
+    private var keyframeStreamIndex = 0
+    private var keyframeDroppedByQueue = 0
+    // Budget (docs §4a): default 2560 px long side; "max quality" = 0 (no
+    // downscale). JPEG quality 0.85 both ways; the 200-record cap lives in
+    // the core track (uniform pose thinning there).
+    @Volatile private var keyframeMaxLongSidePx = 2560
+    private val keyframeJpegQuality = 85
+    private val keyframeQueue: java.util.concurrent.BlockingQueue<KeyframeJob> =
+        java.util.concurrent.LinkedBlockingQueue(2)
+    private var keyframeWriter: Thread? = null
+    // Writer-side reusable buffers (keyframe writer thread only).
+    private var kfArgb: IntArray = IntArray(0)
+    private var kfOutBuffer: java.io.ByteArrayOutputStream =
+        java.io.ByteArrayOutputStream(1 shl 20)
+
     // Timestamp of the last accepted raw depth image. The reprojection
     // guard compares against THIS, not the camera frame timestamp: on many
     // devices raw depth is produced by a separate sensor at its own sample
@@ -479,6 +504,12 @@ class ScanRenderer(
         // Object mode integrates the tap-seeded continuity mask; letting the
         // clip sphere re-enable itself on Start would slice the object.
         pendingAutoCenter = !objectMode
+        // P1: arm the keyframe track with the session (JNI creates the track
+        // instance in scanStart); the writer thread picks jobs from here on.
+        if (keyframeTrackEnabled) {
+            CamlidarCapture.scanSetKeyframeTrack(true, keyframeMaxLongSidePx == 0)
+            ensureKeyframeWriter()
+        }
         captureState = CaptureState.ARMED
     }
 
@@ -651,6 +682,10 @@ class ScanRenderer(
     /** Drops the fusion state and the preview immediately. */
     fun resetScan() {
         CamlidarCapture.scanReset()
+        stopKeyframeWriter()
+        lastKeyframePose = DoubleArray(0)
+        keyframeStreamIndex = 0
+        keyframeDroppedByQueue = 0
         // updatePreview() bails out on scanStats() == null, so the old
         // buffers must be dropped here - otherwise the stale cloud keeps
         // drawing after Reset.
@@ -672,6 +707,34 @@ class ScanRenderer(
         objectSeeded = false
         mainHandler.post { onObjectSeed(false) }
     }
+
+    // ---- P1 keyframe track public API (ScanScreen) ----
+
+    /** Enables the v1 keyframe track for the NEXT scan (before scanStart). */
+    fun setKeyframeTrackEnabled(enabled: Boolean, maxQuality: Boolean) {
+        keyframeTrackEnabled = enabled
+        keyframeMaxLongSidePx = if (maxQuality) 0 else 2560
+        if (enabled) {
+            ensureKeyframeWriter()
+        } else {
+            stopKeyframeWriter()
+        }
+    }
+
+    fun keyframeTrackEnabled(): Boolean = keyframeTrackEnabled
+
+    /** [keyframesStored, droppedByOverflow] or null (no track this scan). */
+    fun keyframeTrackStats(): LongArray? = CamlidarCapture.scanKeyframeTrackStats()
+
+    /** Queue drops (writer pressure) for the stats line. */
+    fun keyframeQueueDrops(): Int = keyframeDroppedByQueue
+
+    /**
+     * Writes the keyframe track into [pathBytes] (.cmlscan). Call off the
+     * main thread; the track must have ≥ 2 records.
+     */
+    fun exportKeyframeTrack(pathBytes: ByteArray): Int =
+        CamlidarCapture.scanKeyframeExport(pathBytes)
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
@@ -956,6 +1019,12 @@ class ScanRenderer(
             lastFusedPose = corePose.copyOf()
             framesSinceFused = 0
 
+            // P1: the keyframe track admits the SAME events (1 deg / 1 cm
+            // against its own last-keyframe pose); the RGB handoff is
+            // fire-and-forget, the depth path below never waits on it.
+            keyframeStreamIndex++
+            maybeEnqueueKeyframe(frame, corePose, keyframeStreamIndex)
+
             val header = buildHeader(width, height, k, corePose, image.timestamp)
             val withConfidence = rawDepthMode && confidence != null
             val total = Cdf2Codec.frameSizeCdf3(width, height, withConfidence)
@@ -1116,6 +1185,243 @@ class ScanRenderer(
         val dz = pose[6] - prev[6]
         return dx * dx + dy * dy + dz * dz >= KEYFRAME_MIN_TRANSLATION_SQ
     }
+
+    // ---- P1: keyframe-RGB track (docs/cmlscan-format.md §4a) ----
+
+    // One queued payload: everything the writer thread needs to encode and
+    // hand to JNI. Byte arrays are freshly allocated per job (the GL thread
+    // reuses its own buffers), so ownership is unambiguous.
+    private class KeyframeJob(
+        val yBytes: ByteArray,
+        val uBytes: ByteArray,
+        val vBytes: ByteArray,
+        val width: Int,
+        val height: Int,
+        val yRowStride: Int,
+        val uvRowStride: Int,
+        val uvPixelStride: Int,
+        val poseWxyzW2c: DoubleArray,
+        val intrinsics: DoubleArray,
+        val timestampNs: Long,
+        val streamIndex: Int,
+    )
+
+    // Starts the async writer thread. Encoding (YUV->RGB->JPEG via the
+    // platform codec) and the JNI add call run OFF the GL thread; the queue
+    // cap of 2 drops instead of blocking when encoding falls behind, so
+    // preview latency never grows (DoD: "без роста латентности записи
+    // глубины").
+    private fun ensureKeyframeWriter() {
+        if (keyframeWriter != null) {
+            return
+        }
+        keyframeWriter = Thread {
+            while (true) {
+                val job = try {
+                    keyframeQueue.take()
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                encodeAndAddKeyframe(job)
+            }
+        }.apply {
+            name = "camlidar-keyframe-writer"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopKeyframeWriter() {
+        keyframeWriter?.interrupt()
+        keyframeWriter = null
+        keyframeQueue.clear()
+    }
+
+    // Called on the GL thread after the fusion gate admits a frame: decides
+    // whether this frame is also a TRACK keyframe (same 1 deg / 1 cm rule,
+    // independent last-keyframe pose) and hands the raw YUV planes to the
+    // writer. Turntable mode skips the track: the pose is frozen, frames
+    // would be duplicates.
+    private fun maybeEnqueueKeyframe(
+        frame: Frame,
+        corePose: DoubleArray,
+        streamIndex: Int,
+    ) {
+        if (!keyframeTrackEnabled || turntableMode) {
+            return
+        }
+        if (!poseMovedKeyframe(corePose)) {
+            return
+        }
+        lastKeyframePose = corePose.copyOf()
+        val image = try {
+            frame.acquireCameraImage()
+        } catch (e: Exception) {
+            // NotYetAvailableException or illegal state: the CPU image is
+            // not for this frame; the depth pipeline continues untouched.
+            return
+        }
+        image.use { img ->
+            val y = img.planes[0]
+            val u = img.planes[1]
+            val v = img.planes[2]
+            fun copyPlane(plane: Image.Plane): ByteArray {
+                val buf = plane.buffer
+                val bytes = ByteArray(buf.remaining())
+                buf.get(bytes)
+                return bytes
+            }
+            val job = KeyframeJob(
+                yBytes = copyPlane(y),
+                uBytes = copyPlane(u),
+                vBytes = copyPlane(v),
+                width = img.width,
+                height = img.height,
+                yRowStride = y.rowStride,
+                uvRowStride = u.rowStride,
+                uvPixelStride = u.pixelStride,
+                poseWxyzW2c = keyframePoseW2c(corePose),
+                intrinsics = keyframeIntrinsics(frame, img.width, img.height),
+                timestampNs = frame.timestamp,
+                streamIndex = streamIndex,
+            )
+            // offer() never blocks: queue full = drop with a counter
+            // (visible in stats via droppedByOverflow comparison).
+            if (!keyframeQueue.offer(job)) {
+                keyframeDroppedByQueue++
+            }
+        }
+    }
+
+    // Same math as poseMovedEnough but against the last TRACK keyframe.
+    private fun poseMovedKeyframe(pose: DoubleArray): Boolean {
+        val prev = lastKeyframePose
+        if (prev.size != pose.size) {
+            return true
+        }
+        val dt = prev[3] * pose[3] + prev[0] * pose[0] + prev[1] * pose[1] + prev[2] * pose[2]
+        val angle = 2.0 * kotlin.math.acos(kotlin.math.abs(dt).coerceAtMost(1.0))
+        if (angle >= KEYFRAME_MIN_ROTATION_RAD) {
+            return true
+        }
+        val dx = pose[4] - prev[4]
+        val dy = pose[5] - prev[5]
+        val dz = pose[6] - prev[6]
+        return dx * dx + dy * dy + dz * dz >= KEYFRAME_MIN_TRANSLATION_SQ
+    }
+
+    // Converts the core pose (cam->world xyzw+xyz, the ARCore flip already
+    // applied) into the track's world->camera record (wxyz, spec §4a):
+    // q_wc = conj(q_cw), t_wc = -R_wc * t_cw.
+    private fun keyframePoseW2c(corePose: DoubleArray): DoubleArray {
+        val qx = -corePose[0]
+        val qy = -corePose[1]
+        val qz = -corePose[2]
+        val qw = corePose[3]
+        // t_wc = R_wc * (-t_cw) where R_wc is the conj rotation.
+        val tx = -corePose[4]
+        val ty = -corePose[5]
+        val tz = -corePose[6]
+        val tx2 = 2.0 * (qy * tz - qz * ty)
+        val ty2 = 2.0 * (qz * tx - qx * tz)
+        val tz2 = 2.0 * (qx * ty - qy * tx)
+        val rx = tx + qw * tx2 + (qy * tz2 - qz * ty2)
+        val ry = ty + qw * ty2 + (qz * tx2 - qx * tz2)
+        val rz = tz + qw * tz2 + (qx * ty2 - qy * tx2)
+        return doubleArrayOf(qw, qx, qy, qz, rx, ry, rz)
+    }
+
+    // RGB intrinsics from ARCore's CPU-image intrinsics (the same sensor
+    // the acquired camera image belongs to), on the image's own grid.
+    private fun keyframeIntrinsics(frame: Frame, w: Int, h: Int): DoubleArray {
+        val intr = frame.camera.imageIntrinsics
+        val dims = intr.imageDimensions
+        val fx = intr.focalLength[0] * w / dims[0].toDouble()
+        val fy = intr.focalLength[1] * h / dims[1].toDouble()
+        val cx = intr.principalPoint[0] * w / dims[0].toDouble()
+        val cy = intr.principalPoint[1] * h / dims[1].toDouble()
+        return doubleArrayOf(fx, fy, cx, cy)
+    }
+
+    // Writer thread: YUV(I420-ish, semi-planar) -> ARGB -> downscale ->
+    // JPEG -> scanAddKeyframe. The platform Bitmap.compress path uses the
+    // hardware-accelerated skew where available; the core never sees raw
+    // YUV.
+    private fun encodeAndAddKeyframe(job: KeyframeJob) {
+        try {
+            val longSide = maxOf(job.width, job.height)
+            val targetLong = if (keyframeMaxLongSidePx in 1 until longSide) {
+                keyframeMaxLongSidePx
+            } else {
+                longSide
+            }
+            val scale = targetLong.toDouble() / longSide
+            val outW = (job.width * scale).toInt().coerceAtLeast(1)
+            val outH = (job.height * scale).toInt().coerceAtLeast(1)
+
+            ensureArgbCapacity(job.width, job.height)
+            yuvToArgb(
+                job.yBytes, job.uBytes, job.vBytes,
+                job.width, job.height,
+                job.yRowStride, job.uvRowStride, job.uvPixelStride,
+                kfArgb,
+            )
+            val full = Bitmap.createBitmap(kfArgb, job.width, job.height, Bitmap.Config.ARGB_8888)
+            val scaled = if (outW != job.width || outH != job.height) {
+                Bitmap.createScaledBitmap(full, outW, outH, true).also { if (it !== full) full.recycle() }
+            } else {
+                full
+            }
+            kfOutBuffer.reset()
+            scaled.compress(Bitmap.CompressFormat.JPEG, keyframeJpegQuality, kfOutBuffer)
+            scaled.recycle()
+            val jpeg = kfOutBuffer.toByteArray()
+            val rc = CamlidarCapture.scanAddKeyframe(
+                jpeg, job.poseWxyzW2c, job.intrinsics,
+                outW, outH, job.timestampNs, job.streamIndex,
+                keyframeJpegQuality / 100f,
+            )
+            if (rc != CamlidarJni.ERR_OK) {
+                postErrorOnce("keyframe_add_failed:$rc")
+            }
+        } catch (e: Exception) {
+            postErrorOnce("keyframe_encode_failed:${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun ensureArgbCapacity(w: Int, h: Int) {
+        if (kfArgb.size < w * h) {
+            kfArgb = IntArray(w * h)
+        }
+    }
+
+    // Semi-planar YUV (Camera2 YUV_420_888 as ARCore delivers it): Y plane
+    // full res, U/V interleaved or planar with pixel strides. Mirrors the
+    // standard conversion used with ARCore CPU images.
+    private fun yuvToArgb(
+        y: ByteArray, u: ByteArray, v: ByteArray,
+        width: Int, height: Int,
+        yStride: Int, uvStride: Int, uvPixelStride: Int,
+        out: IntArray,
+    ) {
+        for (j in 0 until height) {
+            val uvRow = (j shr 1) * uvStride
+            val yRow = j * yStride
+            for (i in 0 until width) {
+                val yVal = (y[yRow + i].toInt() and 0xFF) - 16
+                val uVal = (u[uvRow + (i shr 1) * uvPixelStride].toInt() and 0xFF) - 128
+                val vVal = (v[uvRow + (i shr 1) * uvPixelStride].toInt() and 0xFF) - 128
+                var r = (1192 * yVal + 1634 * vVal) shr 10
+                var g = (1192 * yVal - 833 * vVal - 400 * uVal) shr 10
+                var b = (1192 * yVal + 2066 * uVal) shr 10
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+                out[j * width + i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
 
     // Fixed 128-byte CDF2 header written from Kotlin so the codec stays
     // byte-exact with capture/FrameCodec (little-endian throughout).

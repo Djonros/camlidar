@@ -1,7 +1,9 @@
 ﻿#include <jni.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -11,6 +13,7 @@
 #include "camlidar/capture/DepthFilterStage.h"
 #include "camlidar/capture/FusionStage.h"
 #include "camlidar/capture/FrameCodec.h"
+#include "camlidar/capture/KeyframeTrack.h"
 #include "camlidar/capture/MeshEdit.h"
 #include "camlidar/capture/ScanProfile.h"
 #include "camlidar/capture/TurntableStage.h"
@@ -74,6 +77,19 @@ std::vector<std::vector<std::uint8_t>> g_frames;
 std::size_t g_frames_bytes = 0;
 std::uint64_t g_frames_dropped = 0;
 camlidar::capture::VolumeClip g_volume{};
+
+// P1: .cmlscan v1 keyframe-RGB track. The GL thread pushes records via
+// scanAddKeyframe (encoded JPEG + pose + intrinsics); the async writer
+// (scanKeyframeFlush) serializes the whole track into the archive. The
+// encoder path lives in Kotlin (platform JPEG codec); the core type only
+// stores and thins records. Guarded by its own mutex: the track writer
+// must never block scanAddFrame's g_fusion_mutex.
+camlidar::capture::KeyframeTrack* g_keyframe_track = nullptr;
+std::mutex g_keyframe_mutex;
+bool g_keyframe_track_enabled = false;
+// Device "max quality" toggle: 0 = default budget (2560 px long side),
+// 1 = full resolution (the cap still thins).
+std::uint32_t g_keyframe_max_long_side = camlidar::capture::kKeyframeDefaultMaxLongSide;
 
 // Object-mode seed (v0.1.19): survives scanReprocess (a fresh FusionStage
 // would otherwise drop it and the replay would fuse the whole background).
@@ -257,6 +273,39 @@ void clear_stored_frames() {
     g_frames.clear();
     g_frames_bytes = 0;
     g_frames_dropped = 0;
+}
+
+// ZIP CRC-32 (IEEE 802.3 polynomial), the standard's required algorithm.
+// Table built once on first use; the keyframe export is a cold path.
+std::uint32_t crc32_ieee(const std::uint8_t* data, std::size_t size) {
+    static std::uint32_t table[256];
+    static bool initialized = false;
+    if (!initialized) {
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) != 0u ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            }
+            table[i] = c;
+        }
+        initialized = true;
+    }
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < size; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// P1: resets the keyframe track with the scan (fresh session = fresh
+// track). Called under g_fusion_mutex from scanStart/scanReset paths.
+void clear_keyframe_track_locked() {
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    delete g_keyframe_track;
+    g_keyframe_track = g_keyframe_track_enabled
+        ? new (std::nothrow) camlidar::capture::KeyframeTrack(
+            camlidar::capture::kKeyframeDefaultCap)
+        : nullptr;
 }
 
 void maybe_store_frame(const std::uint8_t* data, std::size_t n) {
@@ -445,6 +494,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     apply_profile_globals_locked();
     const camlidar::capture::FusionOptions options = g_options;
     clear_stored_frames();
+    clear_keyframe_track_locked();
     reset_mesh_edit_locked();
     if (g_filter != nullptr) {
         delete g_filter;
@@ -517,6 +567,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     g_max_cloud_points = 0;
     g_last_error = 0;
     clear_stored_frames();
+    clear_keyframe_track_locked();
 }
 
 // Feeds one CDF3-encoded frame (F2.8) into the depth filter; the emitted
@@ -597,15 +648,18 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
     return ok();
 }
 
-// [frames_fused, mesh vertices, mesh triangles, gate share permille] or null
-// before scanStart. Gate share = surface cells the RC2 observation gate
-// suppressed, permille of all observed cells (the meshing candidate set).
+// [frames_fused, mesh vertices, mesh triangles, gate share permille,
+//  keyframes stored] or null before scanStart. Gate share = surface
+// cells the RC2 observation gate suppressed, permille of all observed
+// cells (the meshing candidate set). Keyframes = the v1 track size
+// (P1); 0 when the track is disabled.
 //
-// The counts come from the LAST extraction. Calling point_count() here made
-// every stats poll re-run marching tetrahedra over the whole volume once a
-// frame landed; the Android loop polls stats every GL frame, so that was the
-// dominant CPU/thermal cost of a scan. Extraction now happens only on the
-// throttled preview refresh / export; these numbers update then.
+// The mesh counts come from the LAST extraction. Calling point_count()
+// here made every stats poll re-run marching tetrahedra over the whole
+// volume once a frame landed; the Android loop polls stats every GL
+// frame, so that was the dominant CPU/thermal cost of a scan.
+// Extraction now happens only on the throttled preview refresh /
+// export; these numbers update then.
 JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
@@ -618,14 +672,25 @@ Java_ru_camlidar_app_CamlidarCapture_scanStats(JNIEnv* env, jobject /*thiz*/) {
             ? static_cast<jlong>(gate.gate_suppressed_cells * 1000 /
                                  gate.observed_cells)
             : 0;
-    const jlong stats[4] = {
+    jlong keyframes = 0;
+    {
+        // The track's own mutex nests after g_fusion_mutex (same order
+        // everywhere), so a concurrent scanKeyframeExport cannot dead-lock
+        // against the GL-thread stats poll.
+        std::lock_guard<std::mutex> kf_lock(g_keyframe_mutex);
+        keyframes = g_keyframe_track != nullptr
+            ? static_cast<jlong>(g_keyframe_track->size())
+            : 0;
+    }
+    const jlong stats[5] = {
         static_cast<jlong>(g_fusion->frames_fused()),
         static_cast<jlong>(g_fusion->cached_vertex_count()),
         static_cast<jlong>(g_fusion->cached_triangle_count()),
         gate_permille,
+        keyframes,
     };
-    jlongArray out = env->NewLongArray(4);
-    env->SetLongArrayRegion(out, 0, 4, stats);
+    jlongArray out = env->NewLongArray(5);
+    env->SetLongArrayRegion(out, 0, 5, stats);
     return out;
 }
 
@@ -1030,6 +1095,237 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetTurntable(JNIEnv* /*env*/, jobject /
     g_turntable_config.enabled = enabled == JNI_TRUE;
     if (g_turntable != nullptr) {
         g_turntable->set_config(g_turntable_config);
+    }
+    return ok();
+}
+
+// ---- P1: .cmlscan v1 keyframe-RGB track ------------------------------------
+
+// Enables/disables keyframe-track collection. Must be called before
+// scanStart (the track instance is created at scan start).
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetKeyframeTrack(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                          jboolean enabled,
+                                                          jboolean maxQuality) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    g_keyframe_track_enabled = enabled == JNI_TRUE;
+    g_keyframe_max_long_side =
+        maxQuality == JNI_TRUE
+            ? 0u  // 0 = full resolution (no downscale)
+            : camlidar::capture::kKeyframeDefaultMaxLongSide;
+    return ok();
+}
+
+// Adds one keyframe record: the encoded JPEG blob plus the frame's pose
+// (world->camera, wxyz-first doubles), RGB intrinsics and dimensions.
+// Called from the async writer thread; never blocks the GL thread.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanAddKeyframe(JNIEnv* env, jobject /*thiz*/,
+                                                     jbyteArray jpeg_bytes,
+                                                     jdoubleArray pose_wxyz,
+                                                     jdoubleArray intrinsics,
+                                                     jint width, jint height,
+                                                     jlong timestamp_ns,
+                                                     jint stream_index,
+                                                     jfloat quality) {
+    if (jpeg_bytes == nullptr || pose_wxyz == nullptr || intrinsics == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
+    }
+    const jsize pose_len = env->GetArrayLength(pose_wxyz);
+    const jsize intr_len = env->GetArrayLength(intrinsics);
+    if (pose_len < 7 || intr_len < 6) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 1});
+    }
+    camlidar::capture::KeyframeRecord record;
+    record.timestamp_ns = static_cast<std::uint64_t>(timestamp_ns);
+    const jsize pose_n = 7;
+    jdouble pose[7];
+    env->GetDoubleArrayRegion(pose_wxyz, 0, pose_n, pose);
+    // Kotlin passes world->camera as (qw, qx, qy, qz, tx, ty, tz).
+    record.quat_wxyz[0] = pose[0];
+    record.quat_wxyz[1] = pose[1];
+    record.quat_wxyz[2] = pose[2];
+    record.quat_wxyz[3] = pose[3];
+    record.translation[0] = pose[4];
+    record.translation[1] = pose[5];
+    record.translation[2] = pose[6];
+    jdouble intr[6];
+    env->GetDoubleArrayRegion(intrinsics, 0, 6, intr);
+    record.fx = intr[0];
+    record.fy = intr[1];
+    record.cx = intr[2];
+    record.cy = intr[3];
+    record.width = static_cast<std::uint32_t>(width);
+    record.height = static_cast<std::uint32_t>(height);
+    record.quality = quality;
+    record.stream_index = static_cast<std::uint32_t>(stream_index);
+
+    const jsize jpeg_len = env->GetArrayLength(jpeg_bytes);
+    record.jpeg.resize(static_cast<std::size_t>(jpeg_len));
+    if (jpeg_len > 0) {
+        env->GetByteArrayRegion(jpeg_bytes, 0, jpeg_len,
+                                reinterpret_cast<jbyte*>(record.jpeg.data()));
+    }
+
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    if (g_keyframe_track == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 1});
+    }
+    auto added = g_keyframe_track->add(std::move(record));
+    if (!added) {
+        return error_code(added.error());
+    }
+    return ok();
+}
+
+// Serializes the whole track into the archive ZIP entries and appends them
+// via the provided writer path (a temp .cmlscan file maintained in Kotlin);
+// returns [records, bytes]. Null/zero when the track is empty.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanKeyframeTrackStats(JNIEnv* env,
+                                                            jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    if (g_keyframe_track == nullptr) {
+        return nullptr;
+    }
+    const jlong stats[2] = {
+        static_cast<jlong>(g_keyframe_track->size()),
+        static_cast<jlong>(g_keyframe_track->dropped_by_overflow()),
+    };
+    jlongArray out = env->NewLongArray(2);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    env->SetLongArrayRegion(out, 0, 2, stats);
+    return out;
+}
+
+// Writes the v1 .cmlscan archive at path from the current track:
+// cmlscan.json (v1, poses converted to the JSON camera->world convention,
+// build_archive_json) + track/NNNNNN.jpg and track/NNNNNN.meta entries
+// (spec §4a layout). The device archive carries no images/ entries: the
+// reader synthesizes them from the blobs, which keeps the file at ~half
+// the size. ZIP_STORED, DOS date 1980-01-01, create_system 3 - the spec's
+// determinism rules, matching make_test_cmlscan.py. Call from
+// Dispatchers.IO; holds g_keyframe_mutex throughout.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
+                                                        jobject /*thiz*/,
+                                                        jbyteArray path_bytes) {
+    if (path_bytes == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 0});
+    }
+    const jsize size = env->GetArrayLength(path_bytes);
+    std::vector<char> path(static_cast<std::size_t>(size) + 1, '\0');
+    if (size > 0) {
+        env->GetByteArrayRegion(path_bytes, 0, size,
+                                reinterpret_cast<jbyte*>(path.data()));
+    }
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    if (g_keyframe_track == nullptr || g_keyframe_track->size() < 2) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 2});
+    }
+    auto entries = g_keyframe_track->serialize_entries();
+#ifdef CAMLIDAR_APP_VERSION
+    const std::string app_version = CAMLIDAR_APP_VERSION;
+#else
+    const std::string app_version = "dev";
+#endif
+    const std::string json = g_keyframe_track->build_archive_json(
+        "android", app_version, g_keyframe_max_long_side,
+        camlidar::capture::kKeyframeDefaultQuality);
+
+    FILE* f = std::fopen(path.data(), "wb");
+    if (f == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 3});
+    }
+    const std::uint32_t dos_time = 0, dos_date = 0x21;  // 1980-01-01
+    std::vector<std::uint8_t> cd;
+    cd.reserve((entries.size() + 1) * 128);
+    std::vector<std::uint8_t> eocd;
+    std::uint32_t running = 0;
+    const auto emit = [&](const std::string& name,
+                          const std::uint8_t* data, std::size_t n) {
+        const std::uint32_t crc = crc32_ieee(data, n);
+        std::vector<std::uint8_t> local;
+        local.reserve(30 + name.size());
+        local.insert(local.end(),
+                     {0x50, 0x4B, 0x03, 0x04, 20, 0, 0, 0, 0, 0});
+        local.push_back(static_cast<std::uint8_t>(dos_time & 0xFF));
+        local.push_back(static_cast<std::uint8_t>((dos_time >> 8) & 0xFF));
+        local.push_back(static_cast<std::uint8_t>(dos_date & 0xFF));
+        local.push_back(static_cast<std::uint8_t>((dos_date >> 8) & 0xFF));
+        for (int b = 0; b < 4; ++b) {
+            local.push_back(static_cast<std::uint8_t>((crc >> (8 * b)) & 0xFF));
+        }
+        for (int b = 0; b < 4; ++b) {
+            local.push_back(static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(n) >> (8 * b)) & 0xFF));
+        }
+        for (int b = 0; b < 4; ++b) {
+            local.push_back(static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(n) >> (8 * b)) & 0xFF));
+        }
+        local.push_back(static_cast<std::uint8_t>(name.size()));
+        local.push_back(0);
+        local.insert(local.end(), name.begin(), name.end());
+        const std::uint32_t local_offset = running;
+        std::fwrite(local.data(), 1, local.size(), f);
+        std::fwrite(data, 1, n, f);
+        running += static_cast<std::uint32_t>(local.size() + n);
+
+        cd.insert(cd.end(),
+                  {0x50, 0x4B, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 0, 0});
+        cd.push_back(static_cast<std::uint8_t>(dos_time & 0xFF));
+        cd.push_back(static_cast<std::uint8_t>((dos_time >> 8) & 0xFF));
+        cd.push_back(static_cast<std::uint8_t>(dos_date & 0xFF));
+        cd.push_back(static_cast<std::uint8_t>((dos_date >> 8) & 0xFF));
+        for (int b = 0; b < 4; ++b) {
+            cd.push_back(static_cast<std::uint8_t>((crc >> (8 * b)) & 0xFF));
+        }
+        for (int b = 0; b < 4; ++b) {
+            cd.push_back(static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(n) >> (8 * b)) & 0xFF));
+        }
+        for (int b = 0; b < 4; ++b) {
+            cd.push_back(static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(n) >> (8 * b)) & 0xFF));
+        }
+        cd.push_back(static_cast<std::uint8_t>(name.size()));
+        cd.push_back(0);
+        cd.insert(cd.end(), {0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0});
+        for (int b = 0; b < 4; ++b) {
+            cd.push_back(static_cast<std::uint8_t>((local_offset >> (8 * b)) & 0xFF));
+        }
+        cd.insert(cd.end(), name.begin(), name.end());
+    };
+
+    emit("cmlscan.json", reinterpret_cast<const std::uint8_t*>(json.data()),
+         json.size());
+    for (const auto& [name, bytes] : entries) {
+        emit(name, bytes.data(), bytes.size());
+    }
+
+    const std::uint32_t cd_offset = running;
+    const std::uint32_t count =
+        static_cast<std::uint32_t>(entries.size()) + 1;
+    std::fwrite(cd.data(), 1, cd.size(), f);
+    running += static_cast<std::uint32_t>(cd.size());
+    eocd.insert(eocd.end(), {0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0});
+    eocd.push_back(static_cast<std::uint8_t>(count & 0xFF));
+    eocd.push_back(static_cast<std::uint8_t>((count >> 8) & 0xFF));
+    eocd.insert(eocd.end(), {0, 0, 0, 0});
+    for (int b = 0; b < 4; ++b) {
+        eocd.push_back(static_cast<std::uint8_t>(
+            ((running - cd_offset) >> (8 * b)) & 0xFF));
+    }
+    for (int b = 0; b < 4; ++b) {
+        eocd.push_back(static_cast<std::uint8_t>((cd_offset >> (8 * b)) & 0xFF));
+    }
+    eocd.insert(eocd.end(), {0, 0});  // comment length
+    std::fwrite(eocd.data(), 1, eocd.size(), f);
+    if (std::fclose(f) != 0) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 4});
     }
     return ok();
 }

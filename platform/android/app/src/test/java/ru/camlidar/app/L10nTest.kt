@@ -164,6 +164,13 @@ class L10nTest {
         assertTrue(ru.scanHintIdle.contains("Начать"))
         assertTrue(en.scanHintPaused.contains("paused"))
         assertTrue(ru.scanHintPaused.contains("пауза"))
+        // P1 keyframe track: one %s (count) in both languages.
+        assertEquals(1, en.scanKeyframeTrack.split("%s").size - 1)
+        assertEquals(1, ru.scanKeyframeTrack.split("%s").size - 1)
+        assertEquals("Keyframes (RGB+poses): 12", L10n.sub(en.scanKeyframeTrack, "12"))
+        assertEquals("Кейфреймы (RGB+позы): 12", L10n.sub(ru.scanKeyframeTrack, "12"))
+        assertEquals("Export .cmlscan (keyframes)", en.scanExportCmlscan)
+        assertEquals("Экспорт .cmlscan (кейфреймы)", ru.scanExportCmlscan)
     }
 
     @Test

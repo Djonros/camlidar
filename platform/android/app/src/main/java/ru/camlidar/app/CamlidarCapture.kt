@@ -146,4 +146,42 @@ object CamlidarCapture {
 
     /** Flat triangle vertex indices (3 per face) of the EDITED mesh. */
     external fun scanMeshEditedIndices(): IntArray?
+
+    // ---- P1: .cmlscan v1 keyframe-RGB track ----
+
+    /**
+     * Enables keyframe-track collection for the next scan (docs/
+     * cmlscan-format.md §4a). [maxQuality] = true records full-resolution
+     * frames (no downscale); false uses the default budget (2560 px long
+     * side, JPEG q 0.85, cap 200 with uniform pose thinning). Call before
+     * scanStart.
+     */
+    external fun scanSetKeyframeTrack(enabled: Boolean, maxQuality: Boolean): Int
+
+    /**
+     * Adds one keyframe: [jpeg] blob, world->camera pose as
+     * (qw, qx, qy, qz, tx, ty, tz), RGB intrinsics as
+     * (fx, fy, cx, cy, width, height), the frame timestamp and its index
+     * in the capture stream. Call off the GL thread (the async writer).
+     */
+    external fun scanAddKeyframe(
+        jpeg: ByteArray,
+        poseWxyz: DoubleArray,
+        intrinsics: DoubleArray,
+        width: Int,
+        height: Int,
+        timestampNs: Long,
+        streamIndex: Int,
+        quality: Float,
+    ): Int
+
+    /** [keyframesStored, droppedByOverflow] for the current track. */
+    external fun scanKeyframeTrackStats(): LongArray?
+
+    /**
+     * Appends the track (track/NNNNNN.jpg + .meta, spec §4a) to the ZIP
+     * archive at [pathBytes] - call it after scanExport wrote the PLY so
+     * the archive holds both. Returns a CoreError code.
+     */
+    external fun scanKeyframeExport(pathBytes: ByteArray): Int
 }

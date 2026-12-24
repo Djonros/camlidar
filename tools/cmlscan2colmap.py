@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """cmlscan2colmap - export a .cmlscan archive into a COLMAP dataset.
 
-Reads the .cmlscan v0 container (docs/cmlscan-format.md) and writes:
+Reads the .cmlscan container (docs/cmlscan-format.md; v0 images/ or the
+v1 keyframe track track/) and writes:
 
     <out>/images/NNNNNN.<ext>  keyframe RGB frames, byte-identical copies
     <out>/cameras.txt          ONE PINHOLE camera from the shared intrinsics
@@ -11,12 +12,22 @@ Reads the .cmlscan v0 container (docs/cmlscan-format.md) and writes:
                                (ready for point_triangulator --input_path)
     <out>/export_summary.txt   counters + prior-ingestion notes
 
+Two pipelines (spike/run_colmap.ps1 dispatch):
+    sfm     (default) plain SfM: feature_extractor -> sequential_matcher
+            -> mapper. Works on v0 scans (no track) and v1 alike.
+    priors  v1 scans with a keyframe track: SIFT on keyframe images,
+            guided matching (camera centers < 15 m apart OR view-axis
+            angle < 20 deg), geometric verification, then
+            point_triangulator with the poses FIXED from the priors.
+            Reports registered share, mean reprojection, and the Sim(3)
+            Umeyama scale of the SfM result vs the priors (report only).
+
 Why Python (not C++): stdlib-only (zipfile/json/math), zero build system
 surface for CI, direct reuse of the CDF/pose knowledge as a standalone
 spike tool; the core stays C++ and this tool never links it.
 
 Usage:
-    python tools/cmlscan2colmap.py <scan.cmlscan> <out_dir>
+    python tools/cmlscan2colmap.py <scan.cmlscan> <out_dir> [--pipeline=sfm|priors]
     python tools/cmlscan2colmap.py --self-test
 """
 
@@ -31,14 +42,20 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 FORMAT_NAME = "cmlscan"
-FORMAT_VERSION = 0
+FORMAT_VERSION = 0          # minimum supported archive version
+FORMAT_VERSION_V1 = 1       # adds the keyframe track (docs §4a)
 IMAGE_DIR = "images"
+TRACK_DIR = "track"
 META_NAME = "cmlscan.json"
 CAMERA_ID = 1
 KNOWN_EXTENSIONS = {"png", "jpeg", "jpg"}
 POSE_CONVENTION = "camera_to_world"
 ROTATION_ORDER = "xyzw"
 QUATERNION_NORM_TOLERANCE = 1e-6
+KEYFRAME_META_BYTES = 120
+# Guided-matching pair gates (docs §6, priors pipeline): meters / radians.
+PRIOR_PAIR_MAX_CENTER_DIST_M = 0.15
+PRIOR_PAIR_MAX_AXIS_ANGLE_RAD = math.radians(20.0)
 
 
 class ExportError(Exception):
@@ -92,7 +109,12 @@ def _require(condition: bool, message: str) -> None:
 
 
 def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
-    """Reads and validates the container; returns (meta, {name: bytes})."""
+    """Reads and validates the container; returns (meta, {name: bytes}).
+
+    v1 compatibility rule (docs §4a): entries under track/ are always
+    returned so the v1 path can use them; v0-only consumers filter them
+    out via select_keyframes (which only walks meta["frames"]).
+    """
     _require(scan_path.is_file(), f"scan file not found: {scan_path}")
     with zipfile.ZipFile(scan_path, "r") as zf:
         infos = zf.infolist()
@@ -108,9 +130,10 @@ def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
 
         _require(meta.get("format") == FORMAT_NAME,
                  f'bad "format": expected "{FORMAT_NAME}"')
-        _require(meta.get("version") == FORMAT_VERSION,
-                 f'unsupported "version": {meta.get("version")!r} '
-                 f"(expected {FORMAT_VERSION})")
+        version = meta.get("version")
+        _require(version in (FORMAT_VERSION, FORMAT_VERSION_V1),
+                 f'unsupported "version": {version!r} '
+                 f"(supported: {FORMAT_VERSION}, {FORMAT_VERSION_V1})")
         _require(meta.get("pose_convention") == POSE_CONVENTION,
                  f'unsupported "pose_convention": {meta.get("pose_convention")!r}')
         _require(meta.get("rotation_order", meta.get("pose_rotation_order"))
@@ -120,6 +143,15 @@ def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
         color_frame = meta.get("color_frame")
         _require(color_frame in ("png", "jpeg"),
                  f'unsupported "color_frame": {color_frame!r}')
+
+        track = meta.get("keyframe_track")
+        if version >= FORMAT_VERSION_V1:
+            _require(isinstance(track, dict),
+                     'v1 archive requires "keyframe_track" metadata')
+            _require(track.get("codec") == "jpeg",
+                     f'unsupported keyframe track codec: {track.get("codec")!r}')
+            _require(isinstance(track.get("count"), int),
+                     '"keyframe_track.count" must be an integer')
 
         frames = meta.get("frames")
         _require(isinstance(frames, list) and len(frames) >= 1,
@@ -131,8 +163,12 @@ def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
             pure = PurePosixPath(info.filename)
             if info.filename == META_NAME:
                 continue
-            _require(len(pure.parts) == 2 and pure.parts[0] == IMAGE_DIR,
-                     f"unexpected entry outside {IMAGE_DIR}/: {info.filename!r}")
+            prefix = pure.parts[0] if len(pure.parts) > 1 else ""
+            _require(prefix in (IMAGE_DIR, TRACK_DIR),
+                     f"unexpected entry outside {IMAGE_DIR}/ and {TRACK_DIR}/: "
+                     f"{info.filename!r}")
+            _require(len(pure.parts) == 2,
+                     f"unexpected nested entry: {info.filename!r}")
             _require(info.filename not in names,
                      f"duplicate archive entry: {info.filename!r}")
             names.add(info.filename)
@@ -140,7 +176,77 @@ def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
             _require(len(data) > 0, f"empty archive entry: {info.filename!r}")
             payloads[info.filename] = data
 
+        if version >= FORMAT_VERSION_V1:
+            # The track is a subset of the capture stream: keyframe gating
+            # (1 deg / 1 cm) admits a subset, the cap may thin it further.
+            _require(2 <= track.get("count", 0) <= len(frames),
+                     '"keyframe_track.count" must be within [2, len(frames)]')
+            for i in range(track.get("count", 0)):
+                for suffix in (".jpg", ".meta"):
+                    name = f"{TRACK_DIR}/{i:06d}{suffix}"
+                    _require(name in payloads,
+                             f"v1 track entry missing: {name}")
+
         return meta, payloads
+
+
+def parse_keyframe_meta(data: bytes, index: int) -> dict:
+    """Parses one 120-byte track/*.meta record (docs §4a layout)."""
+    _require(len(data) == KEYFRAME_META_BYTES,
+             f"track meta #{index}: expected {KEYFRAME_META_BYTES} bytes, "
+             f"got {len(data)}")
+    import struct as _struct
+    (ts,) = _struct.unpack_from("<Q", data, 0)
+    quat_wxyz = _struct.unpack_from("<4d", data, 8)
+    trans = _struct.unpack_from("<3d", data, 40)
+    fx, fy, cx, cy = _struct.unpack_from("<4d", data, 64)
+    (width,) = _struct.unpack_from("<I", data, 96)
+    (height,) = _struct.unpack_from("<I", data, 100)
+    (jpeg_size,) = _struct.unpack_from("<I", data, 104)
+    (quality,) = _struct.unpack_from("<f", data, 108)
+    (stream_index,) = _struct.unpack_from("<I", data, 112)
+
+    _require(fx > 0.0 and fy > 0.0 and width > 0 and height > 0,
+             f"track meta #{index}: bad intrinsics/size")
+    _require(0.0 <= quality <= 1.0, f"track meta #{index}: quality out of range")
+    norm = math.sqrt(sum(q * q for q in quat_wxyz))
+    _require(abs(norm - 1.0) <= QUATERNION_NORM_TOLERANCE,
+             f"track meta #{index}: quaternion is not unit ({norm})")
+    return {
+        "timestamp_ns": ts,
+        # meta stores world->camera (qw-first) ready for COLMAP; the JSON
+        # poses stay camera->world (spec §4). Track records carry both.
+        "quat_wxyz_w2c": list(quat_wxyz),
+        "trans_w2c": list(trans),
+        "fx": fx, "fy": fy, "cx": cx, "cy": cy,
+        "width": width, "height": height,
+        "jpeg_size": jpeg_size, "quality": quality,
+        "stream_index": stream_index,
+    }
+
+
+def load_keyframe_track(meta: dict, payloads: dict[str, bytes]) -> list[dict]:
+    """Reads the v1 track: pairs track/NNNNNN.meta with track/NNNNNN.jpg."""
+    track = meta["keyframe_track"]
+    count = track["count"]
+    records: list[dict] = []
+    for i in range(count):
+        parsed = parse_keyframe_meta(payloads[f"{TRACK_DIR}/{i:06d}.meta"], i)
+        blob = payloads[f"{TRACK_DIR}/{i:06d}.jpg"]
+        _require(len(blob) == parsed["jpeg_size"],
+                 f"track #{i}: jpeg size {len(blob)} != meta {parsed['jpeg_size']}")
+        parsed["bytes"] = blob
+        records.append(parsed)
+    first = records[0]
+    for r in records[1:]:
+        _require(_intrinsics_track_equal(first, r),
+                 "keyframe track intrinsics differ across records")
+    return records
+
+
+def _intrinsics_track_equal(a: dict, b: dict) -> bool:
+    keys = ("fx", "fy", "cx", "cy", "width", "height")
+    return all(a[k] == b[k] for k in keys)
 
 
 def select_keyframes(meta: dict, payloads: dict[str, bytes]) -> list[dict]:
@@ -317,8 +423,23 @@ def write_summary(path: Path, scan_path: Path, keyframes: list[dict],
 # --- export -----------------------------------------------------------------
 
 
-def export(scan_path: Path, out_dir: Path) -> dict:
+def export(scan_path: Path, out_dir: Path, pipeline: str = "sfm") -> dict:
     meta, payloads = load_archive(scan_path)
+    version = meta["version"]
+    has_track = version >= FORMAT_VERSION_V1 and "keyframe_track" in meta
+
+    if pipeline == "priors" and not has_track:
+        raise ExportError(
+            "--pipeline=priors needs a v1 scan with a keyframe track; "
+            "this archive has none (fallback: --pipeline=sfm)")
+
+    if pipeline == "priors":
+        return export_from_track(meta, payloads, out_dir, scan_path)
+    return export_from_images(meta, payloads, out_dir, scan_path)
+
+
+def export_from_images(meta: dict, payloads: dict[str, bytes], out_dir: Path,
+                       scan_path: Path) -> dict:
     keyframes = select_keyframes(meta, payloads)
     skipped = len(meta["frames"]) - len(keyframes)
     intr = keyframes[0]["intr"]
@@ -346,7 +467,86 @@ def export(scan_path: Path, out_dir: Path) -> dict:
         "skipped": skipped,
         "camera": f"PINHOLE {int(intr['width'])}x{int(intr['height'])}",
         "sparse": str(sparse),
+        "pipeline": "sfm",
     }
+
+
+def export_from_track(meta: dict, payloads: dict[str, bytes], out_dir: Path,
+                      scan_path: Path) -> dict:
+    """v1 track export: images + cameras + images.txt priors from the track.
+
+    The track meta stores world->camera poses (COLMAP convention); the
+    shared writers expect camera->world records, so each record is
+    inverted exactly once here and the writer stays authoritative.
+    """
+    records = load_keyframe_track(meta, payloads)
+    _require(len(records) >= 2,
+             "fewer than 2 keyframes in the track: nothing to triangulate")
+    intr = records[0]
+
+    images_dir = out_dir / IMAGE_DIR
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    keyframes = []
+    for position, r in enumerate(records):
+        target = images_dir / f"{position:06d}.jpeg"
+        target.write_bytes(r["bytes"])
+        q_wxyz = tuple(r["quat_wxyz_w2c"])  # world->camera, (qw,qx,qy,qz)
+        q_xyzw_cw = quat_conjugate((q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]))
+        keyframes.append({
+            "rel": f"{position:06d}.jpeg",
+            "quat": q_xyzw_cw,
+            "trans": _t_wc_to_t_cw(q_wxyz, tuple(r["trans_w2c"])),
+            "intr": {"fx": r["fx"], "fy": r["fy"], "cx": r["cx"],
+                     "cy": r["cy"], "width": r["width"], "height": r["height"]},
+            "bytes": r["bytes"],
+        })
+
+    write_cameras_txt(out_dir / "cameras.txt", keyframes[0]["intr"])
+    write_poses_prior(out_dir / "poses_prior.txt", keyframes)
+    sparse = write_sparse_prior(out_dir, keyframes[0]["intr"], keyframes)
+
+    track_meta = meta["keyframe_track"]
+    write_summary_track(out_dir / "export_summary.txt", scan_path, keyframes,
+                        track_meta, intr)
+    return {
+        "keyframes": len(keyframes),
+        "skipped": 0,
+        "camera": f"PINHOLE {int(intr['width'])}x{int(intr['height'])}",
+        "sparse": str(sparse),
+        "pipeline": "priors",
+    }
+
+
+def _t_wc_to_t_cw(quat_wxyz_w2c: tuple, t_wc: tuple) -> tuple:
+    """Recovers the camera->world translation from a world->camera record.
+
+    t_cw = -R_wc^T * t_wc; the inverse rotation applies as the conjugate.
+    """
+    q_wc = quat_normalize((quat_wxyz_w2c[1], quat_wxyz_w2c[2],
+                           quat_wxyz_w2c[3], quat_wxyz_w2c[0]))
+    q_cw = quat_conjugate(q_wc)
+    return quat_rotate(q_cw, tuple(-v for v in t_wc))
+
+
+def write_summary_track(path: Path, scan_path: Path, keyframes: list[dict],
+                        track_meta: dict, intr: dict) -> None:
+    total_bytes = sum(len(kf["bytes"]) for kf in keyframes)
+    lines = [
+        f"scan: {scan_path.name}",
+        "pipeline: priors (v1 keyframe track)",
+        f"keyframes in track: {len(keyframes)}",
+        f"track thinned on device: {bool(track_meta.get('thinned', False))}",
+        f"track cap: {track_meta.get('cap', 'n/a')}",
+        f"camera: 1 PINHOLE {int(intr['width'])}x{int(intr['height'])} "
+        f"fx={float(intr['fx']):.6g} fy={float(intr['fy']):.6g} "
+        f"cx={float(intr['cx']):.6g} cy={float(intr['cy']):.6g}",
+        f"image bytes copied: {total_bytes} (no re-encode)",
+        "poses: world->camera from the track (COLMAP convention); "
+        "point_triangulator keeps them fixed.",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
 
 
 # --- self test ---------------------------------------------------------------
@@ -408,6 +608,35 @@ def self_test() -> int:
           and lines[0].split()[1] == "1"  # qw-first, %.10g drops trailing zeros
           and lines[1] == "" and lines[2] == "")
 
+    # Track meta round trip: serialize a world->camera pose the way the C++
+    # writer does, parse it, and check the w2c->c2w inversion is exact.
+    import struct as _struct
+    qw, qx, qy, qz = 0.1, 0.2, 0.3, 0.9
+    q_wxyz = quat_normalize((qw, qx, qy, qz))
+    t_wc = (0.5, -1.0, 2.5)
+    meta = _struct.pack("<Q", 12345) + _struct.pack("<4d", *q_wxyz) \
+        + _struct.pack("<3d", *t_wc) \
+        + _struct.pack("<4d", 800.0, 800.0, 640.0, 480.0) \
+        + _struct.pack("<I", 1280) + _struct.pack("<I", 960) \
+        + _struct.pack("<I", 100) + _struct.pack("<f", 0.85) \
+        + _struct.pack("<I", 7) + _struct.pack("<I", 0)
+    check("track meta layout is 120 bytes", len(meta) == KEYFRAME_META_BYTES)
+    parsed = parse_keyframe_meta(meta, 0)
+    check("track meta parse keeps w2c pose",
+          parsed["quat_wxyz_w2c"] == list(q_wxyz)
+          and parsed["trans_w2c"] == list(t_wc))
+    t_cw = _t_wc_to_t_cw(q_wxyz, t_wc)
+    # t_cw = -R_wc^T t_wc, so R_wc * t_cw must give back -t_wc exactly.
+    q_wc = quat_normalize((q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]))
+    back = quat_rotate(q_wc, t_cw)
+    check("w2c->c2w translation inversion",
+          all(abs(a + b) < 1e-12 for a, b in zip(back, t_wc)))
+
+    # Guided-matching gate constants are wired to the spec.
+    check("guided matching gates",
+          abs(PRIOR_PAIR_MAX_CENTER_DIST_M - 0.15) < 1e-12
+          and abs(PRIOR_PAIR_MAX_AXIS_ANGLE_RAD - math.radians(20.0)) < 1e-12)
+
     return 1 if failures else 0
 
 
@@ -416,6 +645,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Export a .cmlscan archive into a COLMAP dataset.")
     parser.add_argument("scan", nargs="?", help="path to <scan>.cmlscan")
     parser.add_argument("out", nargs="?", help="output dataset directory")
+    parser.add_argument("--pipeline", choices=("sfm", "priors"), default="sfm",
+                        help="sfm: plain SfM dataset (default); priors: v1 "
+                             "keyframe-track dataset for point_triangulator")
     parser.add_argument("--self-test", action="store_true",
                         help="run built-in unit checks and exit")
     args = parser.parse_args(argv)
@@ -428,13 +660,13 @@ def main(argv: list[str] | None = None) -> int:
                      "(or use --self-test)")
 
     try:
-        summary = export(Path(args.scan), Path(args.out))
+        summary = export(Path(args.scan), Path(args.out), args.pipeline)
     except ExportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"exported {summary['keyframes']} keyframes "
-          f"({summary['skipped']} skipped) as {summary['camera']} -> "
-          f"{args.out}")
+          f"({summary['skipped']} skipped) as {summary['camera']} "
+          f"[{summary['pipeline']}] -> {args.out}")
     return 0
 
 

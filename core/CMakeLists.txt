@@ -22,6 +22,7 @@ add_library(camlidar_core STATIC
     src/MeshCleanup.cpp
     src/MeshEdit.cpp
     src/ScanProfile.cpp
+    src/KeyframeTrack.cpp
 )
 
 if(WIN32)

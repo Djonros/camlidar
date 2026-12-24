@@ -37,6 +37,10 @@ CX = 160.0
 CY = 120.0
 PNG_ZLIB_LEVEL = 6
 ZIP_DATE = (1980, 1, 1, 0, 0, 0)
+# v1 keyframe track: JPEG blobs downsampled from the procedural frames.
+TRACK_LONG_SIDE = 256
+TRACK_FRAMES = 12  # a thinned subset of FRAMES for the track
+TRACK_QUALITY = 0.85
 
 
 def quat_from_axis_angle(axis: tuple[float, float, float],
@@ -241,7 +245,85 @@ def encode_png(width: int, height: int, rgb: bytes) -> bytes:
             + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
 
 
-def build_archive_bytes() -> bytes:
+def encode_jpeg_track(i: int) -> bytes:
+    """Deterministic minimal JPEG: baseline JFIF header + quantized DC-only
+    scan for a solid gray block. Real decoders render a gray image; SIFT
+    does not need the track fixture to be photoreal, only structurally a
+    valid JPEG (SOI/APP0/DQT/SOF0/DHT/SOS/EOI) with the right dimensions.
+
+    The entropy-coded data encodes one minimum coded unit (8x8) as DC-only
+    coefficients; images 8x8 gray, scaled by the decoder to the SOF size.
+    """
+    width = TRACK_LONG_SIDE
+    height = TRACK_LONG_SIDE * HEIGHT // WIDTH  # keep the frame aspect
+
+    def seg(marker: int, payload: bytes) -> bytes:
+        return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    head = b"\xFF\xD8"  # SOI
+    # APP0 JFIF
+    head += seg(0xE0, b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    # DQT: table 0, all 16s (flat quantization)
+    head += seg(0xDB, b"\x00" + bytes([16]) * 64)
+    # SOF0: 8-bit precision, height x width, 1 component (grayscale)
+    head += seg(0xC0, struct.pack(">BHHB", 8, height, width, 1)
+                + bytes([1, 0x11, 0]))
+    # DHT: DC table 0 - symbol 0x00 (category 0) with its Huffman code "00"
+    dht_payload = b"\x00" + bytes([1, 2]) + bytes([0b00, 0b01]) + bytes([0, 1])
+    head += seg(0xC4, dht_payload)
+    # SOS: 1 component, DC table 0, no AC table needed for this toy stream
+    head += seg(0xDA, b"\x01" + bytes([1, 0x00]) + bytes([0, 63, 0]))
+    # Entropy data: each MCU is DC symbol 0x00 (code 0b00, 2 bits) - a flat
+    # gray block; pad the final byte with 1s.
+    mcus = ((width + 7) // 8) * ((height + 7) // 8)
+    bits = "00" * mcus
+    bits += "1" * ((8 - len(bits) % 8) % 8)
+    scan = bytes(int(bits[k:k + 8], 2) for k in range(0, len(bits), 8))
+    scan = scan.replace(b"\xFF", b"\xFF\x00")  # byte stuffing
+    tail = b"\xFF\xD9"  # EOI
+    return head + scan + tail
+
+
+def track_pose(i: int) -> tuple[tuple[float, float, float, float],
+                                tuple[float, float, float]]:
+    """Track pose i in world->camera (COLMAP convention, wxyz order)."""
+    quat_cw, t_cw = frame_pose(i * FRAMES // TRACK_FRAMES)
+    q_wc = quat_conjugate(quat_cw)
+    # t_wc = -R_wc * t_cw (rotate the negated camera->world translation by
+    # the inverse rotation).
+    t_wc = quat_rotate(q_wc, tuple(-v for v in t_cw))
+    return (q_wc[3], q_wc[0], q_wc[1], q_wc[2]), t_wc
+
+
+def build_track() -> tuple[dict, dict[str, bytes]]:
+    entries: dict[str, bytes] = {}
+    track_meta = {
+        "codec": "jpeg",
+        "max_long_side_px": TRACK_LONG_SIDE,
+        "quality": TRACK_QUALITY,
+        "cap": 200,
+        "thinned": False,
+        "count": TRACK_FRAMES,
+    }
+    for i in range(TRACK_FRAMES):
+        quat_wxyz, t_wc = track_pose(i)
+        meta = struct.pack("<Q", i * 33_333_333)
+        meta += struct.pack("<4d", *quat_wxyz)
+        meta += struct.pack("<3d", *t_wc)
+        meta += struct.pack("<4d", FX, FY, CX, CY)
+        meta += struct.pack("<I", TRACK_LONG_SIDE)
+        meta += struct.pack("<I", TRACK_LONG_SIDE * HEIGHT // WIDTH)
+        jpeg = encode_jpeg_track(i)
+        meta += struct.pack("<I", len(jpeg))
+        meta += struct.pack("<f", TRACK_QUALITY)
+        meta += struct.pack("<I", i * FRAMES // TRACK_FRAMES)
+        meta += struct.pack("<I", 0)
+        entries[f"track/{i:06d}.jpg"] = jpeg
+        entries[f"track/{i:06d}.meta"] = meta
+    return track_meta, entries
+
+
+def build_archive_bytes(version: int = 0) -> bytes:
     frames_meta = []
     images: dict[str, bytes] = {}
     for i in range(FRAMES):
@@ -259,7 +341,7 @@ def build_archive_bytes() -> bytes:
         })
     meta = {
         "format": "cmlscan",
-        "version": 0,
+        "version": version,
         "device_model": "fixture",
         "app_version": "0.1.28",
         "color_frame": "png",
@@ -267,15 +349,26 @@ def build_archive_bytes() -> bytes:
         "pose_rotation_order": "xyzw",
         "frames": frames_meta,
     }
+    extra_entries: dict[str, bytes] = {}
+    if version >= 1:
+        track_meta, track_entries = build_track()
+        meta["keyframe_track"] = track_meta
+        extra_entries.update(track_entries)
     meta_bytes = json_dumps(meta).encode("utf-8")
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as zf:
-        for name in sorted([META] + list(images)):
+        names = sorted([META] + list(images) + list(extra_entries))
+        for name in names:
             info = zipfile.ZipInfo(name, date_time=ZIP_DATE)
             info.create_system = 3
             info.compress_type = zipfile.ZIP_STORED
-            zf.writestr(info, meta_bytes if name == META else images[name])
+            if name == META:
+                zf.writestr(info, meta_bytes)
+            elif name in images:
+                zf.writestr(info, images[name])
+            else:
+                zf.writestr(info, extra_entries[name])
     return buffer.getvalue()
 
 
@@ -310,13 +403,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate the deterministic .cmlscan test fixture.")
     parser.add_argument("out", help="output <name>.cmlscan path")
+    parser.add_argument("--version", type=int, choices=(0, 1), default=0,
+                        help="spec version: 0 = images only, 1 = adds the "
+                             "keyframe track (docs/cmlscan-format.md §4a)")
     parser.add_argument("--check", action="store_true",
                         help="compare a freshly built archive against OUT "
                              "byte-for-byte instead of writing")
     args = parser.parse_args(argv)
 
     verify_poses()
-    fresh = build_archive_bytes()
+    fresh = build_archive_bytes(version=args.version)
     out = Path(args.out)
     if args.check:
         if not out.is_file():
@@ -329,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(fresh)
-    print(f"fixture written: {out} ({len(fresh)} bytes)")
+    print(f"fixture written: {out} ({len(fresh)} bytes, v{args.version})")
     return 0
 
 

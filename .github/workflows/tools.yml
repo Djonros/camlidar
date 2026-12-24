@@ -64,6 +64,39 @@ jobs:
           "
         shell: bash
 
+      - name: v1 track fixture (priors pipeline + compatibility)
+        run: |
+          python tools/make_test_cmlscan.py fixture-v1.cmlscan --version 1
+          # v1 through the priors pipeline: track/ becomes images + priors.
+          python tools/cmlscan2colmap.py fixture-v1.cmlscan colmap-v1-priors --pipeline priors
+          python -c "
+          from pathlib import Path
+          d = Path('colmap-v1-priors')
+          images = sorted((d / 'images').glob('*.jpeg'))
+          assert len(images) == 12, f'expected 12 track images, got {len(images)}'
+          priors = [l for l in (d / 'poses_prior.txt').read_text().splitlines()
+                    if l and not l.startswith('#')]
+          assert len(priors) == 12, f'expected 12 priors, got {len(priors)}'
+          assert 'pipeline: priors' in (d / 'export_summary.txt').read_text()
+          cam = (d / 'cameras.txt').read_text().splitlines()[1]
+          assert cam == '1 PINHOLE 256 192 220 220 160 120', cam
+          print('v1 priors OK: 12 keyframes from the track')
+          "
+          # v1 through the plain sfm pipeline still works (images/ path).
+          python tools/cmlscan2colmap.py fixture-v1.cmlscan colmap-v1-sfm --pipeline sfm
+          python -c "
+          from pathlib import Path
+          images = list(Path('colmap-v1-sfm/images').glob('*.png'))
+          assert len(images) == 24, len(images)
+          print('v1 sfm OK: 24 png keyframes')
+          "
+          # v0 scan through priors must fail cleanly (no track -> sfm).
+          r=0; python tools/cmlscan2colmap.py fixture.cmlscan neg-priors --pipeline priors || r=1
+          assert="$([ $r -eq 1 ] && echo rejected || echo ACCEPTED)"
+          echo "v0+priors: $assert"
+          [ "$r" -eq 1 ]
+        shell: bash
+
       - name: Negative cases (corrupt archives must fail cleanly)
         run: |
           python -c "

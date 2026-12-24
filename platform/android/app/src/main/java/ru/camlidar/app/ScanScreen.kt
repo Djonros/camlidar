@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -174,6 +175,31 @@ fun ScanScreen(
                         saveLauncher.launch(fileName)
                     }
                     CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
+                    else -> status = s.scanExportFailed
+                }
+            }
+        }
+    }
+
+    // P1: writes the v1 keyframe track as a standalone .cmlscan (JSON +
+    // track/*), no license gate (priors are a research artifact, not a
+    // mesh export). Same SAF flow.
+    fun exportCmlscanAsync() {
+        if (exporting) {
+            return
+        }
+        exporting = true
+        status = s.scanExportPreparing
+        scope.launch(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, "camlidar-scan.cmlscan")
+            val rc = renderer.exportKeyframeTrack(tmp.absolutePath.toByteArray(Charsets.UTF_8))
+            scope.launch(Dispatchers.Main) {
+                exporting = false
+                when (rc) {
+                    CamlidarJni.ERR_OK -> {
+                        pendingExportFile = tmp
+                        saveLauncher.launch("camlidar-scan.cmlscan")
+                    }
                     else -> status = s.scanExportFailed
                 }
             }
@@ -618,6 +644,33 @@ fun ScanScreen(
             enabled = !exporting,
         ) {
             Text(text = s.scanExportStl)
+        }
+        // P1: v1 keyframe track - the toggle arms collection for the next
+        // scan; the export button writes the collected .cmlscan.
+        val keyframeStats = renderer.keyframeTrackStats()
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Switch(
+                checked = renderer.keyframeTrackEnabled(),
+                onCheckedChange = { enabled ->
+                    renderer.setKeyframeTrackEnabled(enabled, maxQuality = false)
+                },
+            )
+            Text(
+                text = L10n.sub(
+                    s.scanKeyframeTrack,
+                    "${keyframeStats?.getOrNull(0) ?: 0}",
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        OutlinedButton(
+            onClick = { exportCmlscanAsync() },
+            enabled = !exporting && (keyframeStats?.getOrNull(0) ?: 0) >= 2,
+        ) {
+            Text(text = s.scanExportCmlscan)
         }
         OutlinedButton(onClick = onBack) {
             Text(text = s.scanBack)
