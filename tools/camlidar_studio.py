@@ -53,6 +53,16 @@ import sys
 import time
 from pathlib import Path
 
+# The log carries Cyrillic stage totals; a Windows console defaults to a
+# legacy codepage and crashes on them. Force UTF-8 (Python 3.7+).
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8",
+                                                              "utf8"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 EXPECTED_COLMAP = "4.2.1"
 EXPECTED_OPENMVS = "2.4.0"
 

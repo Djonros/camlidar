@@ -96,6 +96,7 @@ def main() -> int:
         "CAMLIDAR_STUB_SLEEP": "0",
         "CAMLIDAR_THREADS": "4",
         "PYTHONPATH": str(HERE),
+        "PYTHONIOENCODING": "utf-8",
     }
 
     # ---- run 1: full pipeline against stubs -----------------------------
