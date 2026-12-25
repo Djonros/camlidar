@@ -133,6 +133,9 @@ class ScanRenderer(
     private var lastKeyframePose = DoubleArray(0)
     private var keyframeStreamIndex = 0
     private var keyframeDroppedByQueue = 0
+    // Frames the CPU camera image was unavailable for (device-dependent);
+    // surfaced once + every 100th so an empty track is diagnosable.
+    @Volatile private var keyframeImageDrops = 0L
     // Budget (docs §4a): default 2560 px long side; "max quality" = 0 (no
     // downscale). JPEG quality 0.85 both ways; the 200-record cap lives in
     // the core track (uniform pose thinning there).
@@ -687,6 +690,13 @@ class ScanRenderer(
         lastKeyframePose = DoubleArray(0)
         keyframeStreamIndex = 0
         keyframeDroppedByQueue = 0
+        keyframeImageDrops = 0L
+        // Re-arm the native track so the next scan collects from zero
+        // (scanReset deletes it along with the session).
+        if (keyframeTrackEnabled) {
+            CamlidarCapture.scanSetKeyframeTrack(true, keyframeMaxLongSidePx == 0)
+            ensureKeyframeWriter()
+        }
         // updatePreview() bails out on scanStats() == null, so the old
         // buffers must be dropped here - otherwise the stale cloud keeps
         // drawing after Reset.
@@ -1258,8 +1268,15 @@ class ScanRenderer(
         val image = try {
             frame.acquireCameraImage()
         } catch (e: Exception) {
-            // NotYetAvailableException or illegal state: the CPU image is
-            // not for this frame; the depth pipeline continues untouched.
+            // NotYetAvailableException / IllegalStateException /
+            // CameraNotAvailable: the CPU image stream is unavailable on
+            // this device/session; count the drops so "0 keyframes after a
+            // scan" is diagnosable without adb (surfaced in stats).
+            keyframeImageDrops++
+            if (keyframeImageDrops == 1L || keyframeImageDrops % 100 == 0L) {
+                postErrorOnce("keyframe_camera_image_unavailable:" +
+                    e.javaClass.simpleName)
+            }
             return
         }
         image.use { img ->

@@ -232,6 +232,11 @@ fun ScanScreen(
                         pendingExportFile = tmp
                         saveLauncher.launch("camlidar-scan.cmlscan")
                     }
+                    // 6 (Cancelled) = fewer than 2 keyframes collected:
+                    // the track was off or the CPU image stream was
+                    // unavailable - tell the user, not just "export failed".
+                    CamlidarJni.ERR_CANCELLED ->
+                        status = s.scanKeyframeEmpty
                     else -> status = s.scanExportFailed
                 }
             }

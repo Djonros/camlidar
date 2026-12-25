@@ -1101,18 +1101,36 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetTurntable(JNIEnv* /*env*/, jobject /
 
 // ---- P1: .cmlscan v1 keyframe-RGB track ------------------------------------
 
-// Enables/disables keyframe-track collection. Must be called before
-// scanStart (the track instance is created at scan start).
+// Enables/disables keyframe-track collection. The track instance is
+// created HERE, not at the next scanStart: the fusion session is
+// auto-created on screen entry (resumeSession -> scanStart), which is
+// BEFORE the user can flip the toggle - a toggle-armed session must
+// collect keyframes from the frames it already fused.
 JNIEXPORT jint JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanSetKeyframeTrack(JNIEnv* /*env*/, jobject /*thiz*/,
                                                           jboolean enabled,
                                                           jboolean maxQuality) {
-    std::lock_guard<std::mutex> lock(g_fusion_mutex);
-    g_keyframe_track_enabled = enabled == JNI_TRUE;
-    g_keyframe_max_long_side =
-        maxQuality == JNI_TRUE
-            ? 0u  // 0 = full resolution (no downscale)
-            : camlidar::capture::kKeyframeDefaultMaxLongSide;
+    {
+        std::lock_guard<std::mutex> lock(g_fusion_mutex);
+        g_keyframe_track_enabled = enabled == JNI_TRUE;
+        g_keyframe_max_long_side =
+            maxQuality == JNI_TRUE
+                ? 0u  // 0 = full resolution (no downscale)
+                : camlidar::capture::kKeyframeDefaultMaxLongSide;
+    }
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    if (g_keyframe_track_enabled) {
+        if (g_keyframe_track == nullptr) {
+            g_keyframe_track = new (std::nothrow) camlidar::capture::KeyframeTrack(
+                camlidar::capture::kKeyframeDefaultCap);
+            if (g_keyframe_track == nullptr) {
+                return error_code(camlidar::Error{camlidar::CoreError::OutOfMemory, 8});
+            }
+        }
+    } else {
+        delete g_keyframe_track;
+        g_keyframe_track = nullptr;
+    }
     return ok();
 }
 
