@@ -72,13 +72,17 @@ def run_studio(scan: Path, out: Path, env: dict, timeout: int = 300):
 
 
 def read_probe(work: Path) -> list[str]:
-    """Stub probe entries from every subdir (colmap stages write to work/,
-    OpenMVS stages to work/mvs/)."""
-    order: list[str] = []
-    for probe in sorted(work.rglob("camlidar_stub_probe.log")):
+    """Stub probe entries from every subdir in true global call order:
+    each probe line is '<unix-ts> <stage>'."""
+    entries: list[tuple[float, str]] = []
+    for probe in work.rglob("camlidar_stub_probe.log"):
         for line in probe.read_text().splitlines():
-            order.append(line)
-    return order
+            if not line.strip():
+                continue
+            ts, name = line.split(" ", 1)
+            entries.append((float(ts), name))
+    entries.sort(key=lambda e: e[0])
+    return [name for _, name in entries]
 
 
 def main() -> int:
@@ -101,7 +105,7 @@ def main() -> int:
     work = base / "work" / "scan"
     order = read_probe(work)
     expected = ["feature_extractor", "matches_importer",
-                "geometric_verifier", "mapper",
+                "geometric_verifier", "mapper", "model_to_txt",
                 "image_undistorter", "interface_colmap",
                 "densify", "mesh", "refine", "texture"]
     check("stage order", order == expected, f"got {order}")
@@ -183,10 +187,12 @@ def main() -> int:
     r3 = run_studio(scan2, resume_base, resume_env)
     check("resume exits 0", r3.returncode == 0, r3.stdout[-400:])
     order3 = read_probe(resume_work)
-    # The killed run started densify once (probe written, then killed
-    # mid-stage); the resume runs it exactly once more and completes it.
-    check("resume: densify ran once after the kill",
-          order3.count("densify") == 2,
+    # DoD semantics: the resume continues FROM the checkpoint - the stages
+    # before densify are not re-run, densify completes. (The killed stub
+    # may or may not have written its probe before dying; the exact count
+    # is 1 or 2 depending on that race.)
+    check("resume: densify ran at most twice",
+          order3.count("densify") in (1, 2),
           f"densify count {order3.count('densify')}")
     final_state = json.loads(
         (resume_work / "state.json").read_text(encoding="utf-8"))

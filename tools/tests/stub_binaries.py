@@ -17,8 +17,9 @@ PROBE = "camlidar_stub_probe.log"
 
 
 def log(workdir: str, name: str) -> None:
+    ts = time.time()
     with open(Path(workdir) / PROBE, "a", encoding="utf-8") as f:
-        f.write(name + "\n")
+        f.write(f"{ts:.6f} {name}\n")
 
 
 def argv_value(flag: str) -> str | None:
@@ -96,6 +97,15 @@ def main() -> int:
         write_images_txt(model / "images.txt", images_count(dataset))
         (model / "cameras.txt").write_text("1 PINHOLE 256 192 220 220 160 120\n")
         (model / "points3D.txt").write_text("# empty\n")
+        return finish()
+
+    if cmd == "model_converter":
+        log(wd, "model_to_txt")
+        out = Path(argv_value("--output_path"))
+        out.mkdir(parents=True, exist_ok=True)
+        write_images_txt(out / "images.txt", images_count(out))
+        (out / "cameras.txt").write_text("1 PINHOLE 256 192 220 220 160 120\n")
+        (out / "points3D.txt").write_text("# converted\n")
         return finish()
 
     if cmd == "point_triangulator":
