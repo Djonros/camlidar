@@ -97,6 +97,7 @@ def physical_cores() -> int:
                 ["powershell", "-NoProfile", "-Command",
                  "(Get-CimInstance Win32_Processor).NumberOfCores"],
                 capture_output=True, text=True, timeout=30,
+                encoding="utf-8", errors="replace",
             ).stdout.strip()
             if out.isdigit():
                 return int(out)
@@ -206,6 +207,7 @@ class Studio:
                     argv = [sys.executable] + argv
                 proc = subprocess.run(
                     argv, cwd=cwd, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
                 )
                 (self.work / f"{stage}.log").write_text(
                     (proc.stdout or "") + (proc.stderr or ""),
@@ -308,7 +310,8 @@ class Studio:
         """Runs a tool argv; python stubs are dispatched via sys.executable."""
         if self._is_python_stub(Path(argv[0])):
             argv = [sys.executable] + argv
-        return subprocess.run(argv, capture_output=capture, text=True)
+        return subprocess.run(argv, capture_output=capture, text=True,
+                              encoding="utf-8", errors="replace")
 
     # ---- stages -------------------------------------------------------------
 
@@ -325,7 +328,8 @@ class Studio:
         proc = subprocess.run(
             [sys.executable, str(script), str(self.scan), str(dataset),
              "--pipeline", "priors"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace")
         if proc.returncode == 0:
             self.priors_used = True
             self.log(f"export: priors dataset ready ({proc.stdout.strip()})")
@@ -337,7 +341,8 @@ class Studio:
             raise StageFailed(f"export failed: {proc.stderr.strip()[:300]}")
         proc = subprocess.run(
             [sys.executable, str(script), str(self.scan), str(dataset),
-             "--pipeline", "sfm"], capture_output=True, text=True)
+             "--pipeline", "sfm"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise StageFailed(f"export failed: {proc.stderr.strip()[:300]}")
         self.log(f"export: sfm dataset ready ({proc.stdout.strip()})")
@@ -390,7 +395,8 @@ class Studio:
              "--out", str(pairs),
              "--max-center-dist-m", str(PRIOR_PAIR_MAX_CENTER_DIST_M),
              "--max-axis-angle-deg", str(PRIOR_PAIR_MAX_AXIS_ANGLE_DEG)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace")
         if proc.returncode != 0:
             raise StageFailed(f"guided_pairs failed: {proc.stderr[:200]}")
         self.log(f"guided_pairs: {proc.stdout.strip()}")
@@ -765,7 +771,8 @@ class Studio:
             return
         proc = subprocess.run(
             [sys.executable, str(script), str(ply), str(self.result),
-             "preview"], capture_output=True, text=True)
+             "preview"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             self.note(f"preview renders skipped: {proc.stderr.strip()[:160]}")
 
