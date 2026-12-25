@@ -97,6 +97,12 @@ jobs:
           [ "$r" -eq 1 ]
         shell: bash
 
+      - name: Studio orchestration (stub binaries)
+        run: |
+          python -m pip install --quiet trimesh numpy pillow || true
+          python tools/tests/test_studio.py
+        shell: bash
+
       - name: Negative cases (corrupt archives must fail cleanly)
         run: |
           python -c "

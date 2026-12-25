@@ -388,11 +388,37 @@ def write_sparse_prior(out_dir: Path, intr: dict, keyframes: list[dict]) -> Path
     sparse.mkdir(parents=True, exist_ok=True)
     write_cameras_txt(sparse / "cameras.txt", intr)
     chunks = []
+    # COLMAP 4.2.1 model loader requires the full rig-schema set
+    # (frames.txt + rigs.txt): a txt model without them crashes
+    # IncrementalPipeline silently (exit 0xC0000409-class).
+    rig_lines = [
+        "# Rig list with one line of data per rig:",
+        "#   RIG_ID, NUM_SENSORS, REF_SENSOR_TYPE, REF_SENSOR_ID, "
+        "SENSORS[] as (SENSOR_TYPE, SENSOR_ID, HAS_POSE, [QW, QX, QY, QZ, "
+        "TX, TY, TZ])",
+        "# Number of rigs: 1",
+        "1 1 CAMERA 1",
+    ]
+    (sparse / "rigs.txt").write_text("\n".join(rig_lines) + "\n",
+                                     encoding="utf-8")
+    frame_lines = [
+        "# Frame list with one line of data per frame:",
+        "#   FRAME_ID, RIG_ID, RIG_FROM_WORLD[QW, QX, QY, QZ, TX, TY, TZ], "
+        "NUM_DATA_IDS, DATA_IDS[] as (SENSOR_TYPE, SENSOR_ID, DATA_ID)",
+        f"# Number of frames: {len(keyframes)}",
+    ]
     for image_id, kf in enumerate(keyframes, start=1):
         quat_wc, t_wc = cam_to_world_to_world_to_cam(kf["quat"], kf["trans"])
         chunks.append(format_images_txt(image_id, quat_wc, t_wc, CAMERA_ID,
                                         kf["rel"]))
+        qwc_str = " ".join(f"{v:.16g}" for v in (quat_wc[0], quat_wc[1],
+                                                 quat_wc[2], quat_wc[3],
+                                                 t_wc[0], t_wc[1], t_wc[2]))
+        frame_lines.append(
+            f"{image_id} 1 {qwc_str} 1 CAMERA 1 {image_id}")
     (sparse / "images.txt").write_text("".join(chunks), encoding="utf-8")
+    (sparse / "frames.txt").write_text("\n".join(frame_lines) + "\n",
+                                       encoding="utf-8")
     (sparse / "points3D.txt").write_text(
         "# 3D point list with one line per point (empty: nothing triangulated "
         "yet).\n", encoding="utf-8")

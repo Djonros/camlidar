@@ -170,6 +170,11 @@ def ray_triangle(origin: tuple[float, float, float],
 
 
 def render_frame(i: int) -> bytes:
+    """Procedural frame as a PNG (the images/ path, byte-identical export)."""
+    return encode_png(WIDTH, HEIGHT, render_frame_rgb(i))
+
+
+def render_frame_rgb(i: int) -> bytes:
     """Procedural RGB frame: shaded box on a checkerboard backdrop."""
     pixels = bytearray(WIDTH * HEIGHT * 3)
     q_cw, t_cw = frame_pose(i)
@@ -225,7 +230,7 @@ def render_frame(i: int) -> bytes:
                 pixels[base + 1] = hit_color[1]
                 pixels[base + 2] = hit_color[2]
 
-    return encode_png(WIDTH, HEIGHT, pixels)
+    return bytes(pixels)
 
 
 def encode_png(width: int, height: int, rgb: bytes) -> bytes:
@@ -246,42 +251,24 @@ def encode_png(width: int, height: int, rgb: bytes) -> bytes:
 
 
 def encode_jpeg_track(i: int) -> bytes:
-    """Deterministic minimal JPEG: baseline JFIF header + quantized DC-only
-    scan for a solid gray block. Real decoders render a gray image; SIFT
-    does not need the track fixture to be photoreal, only structurally a
-    valid JPEG (SOI/APP0/DQT/SOF0/DHT/SOS/EOI) with the right dimensions.
+    """Deterministic-in-environment JPEG track blob with real texture.
 
-    The entropy-coded data encodes one minimum coded unit (8x8) as DC-only
-    coefficients; images 8x8 gray, scaled by the decoder to the SOF size.
+    Renders the same procedural frame the images/ path uses (checkerboard
+    + box), downscaled to the track resolution, and encodes it with the
+    platform JPEG codec (Pillow). Same-environment determinism (the spec's
+    --check contract): the byte stream depends on the Pillow build, but a
+    rerun in the same environment reproduces it exactly.
     """
-    width = TRACK_LONG_SIDE
-    height = TRACK_LONG_SIDE * HEIGHT // WIDTH  # keep the frame aspect
+    from io import BytesIO
+    from PIL import Image  # deferred: previews are optional per the spec
 
-    def seg(marker: int, payload: bytes) -> bytes:
-        return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
-
-    head = b"\xFF\xD8"  # SOI
-    # APP0 JFIF
-    head += seg(0xE0, b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
-    # DQT: table 0, all 16s (flat quantization)
-    head += seg(0xDB, b"\x00" + bytes([16]) * 64)
-    # SOF0: 8-bit precision, height x width, 1 component (grayscale)
-    head += seg(0xC0, struct.pack(">BHHB", 8, height, width, 1)
-                + bytes([1, 0x11, 0]))
-    # DHT: DC table 0 - symbol 0x00 (category 0) with its Huffman code "00"
-    dht_payload = b"\x00" + bytes([1, 2]) + bytes([0b00, 0b01]) + bytes([0, 1])
-    head += seg(0xC4, dht_payload)
-    # SOS: 1 component, DC table 0, no AC table needed for this toy stream
-    head += seg(0xDA, b"\x01" + bytes([1, 0x00]) + bytes([0, 63, 0]))
-    # Entropy data: each MCU is DC symbol 0x00 (code 0b00, 2 bits) - a flat
-    # gray block; pad the final byte with 1s.
-    mcus = ((width + 7) // 8) * ((height + 7) // 8)
-    bits = "00" * mcus
-    bits += "1" * ((8 - len(bits) % 8) % 8)
-    scan = bytes(int(bits[k:k + 8], 2) for k in range(0, len(bits), 8))
-    scan = scan.replace(b"\xFF", b"\xFF\x00")  # byte stuffing
-    tail = b"\xFF\xD9"  # EOI
-    return head + scan + tail
+    frame = render_frame_rgb(i * FRAMES // TRACK_FRAMES)
+    tw, th = TRACK_LONG_SIDE, TRACK_LONG_SIDE * HEIGHT // WIDTH
+    image = Image.frombytes("RGB", (WIDTH, HEIGHT), frame)
+    image = image.resize((tw, th), Image.BILINEAR)
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=int(TRACK_QUALITY * 100))
+    return buffer.getvalue()
 
 
 def track_pose(i: int) -> tuple[tuple[float, float, float, float],
