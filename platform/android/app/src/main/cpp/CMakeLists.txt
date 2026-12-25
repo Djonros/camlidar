@@ -64,7 +64,7 @@ target_include_directories(camlidar_jni
 
 # App version string for cmlscan.json (kept in sync with build.gradle.kts
 # versionName by CI release workflow; update both on a version bump).
-target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.28")
+target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.31")
 
 find_library(log-lib log)
 target_link_libraries(camlidar_jni PRIVATE ${log-lib} android ed25519)
