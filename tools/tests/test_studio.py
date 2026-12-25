@@ -63,12 +63,14 @@ def fixture(path: Path) -> Path:
 def run_studio(scan: Path, out: Path, env: dict, timeout: int = 300):
     e = os.environ.copy()
     e.update(env)
+    e["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, str(STUDIO), "process", str(scan),
          "--preset", "fast", "--out", str(out),
          "--colmap", str(out / "bin" / "colmap"),
          "--openmvs", str(out / "bin" / "DensifyPointCloud")],
-        capture_output=True, text=True, timeout=timeout, env=e)
+        capture_output=True, text=True, timeout=timeout, env=e,
+        encoding="utf-8", errors="replace")
 
 
 def read_probe(work: Path) -> list[str]:
