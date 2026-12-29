@@ -24,6 +24,11 @@ constexpr std::int64_t kBlockBias = 1 << 20;
 // inside the 20-bit signed range SurfaceExtractor uses for edge keys.
 constexpr std::int64_t kVoxelLimit = (1 << 19) - 2;
 
+// Weight of one free-space observation. A quarter of a full surface hit: a
+// single bad far reading cannot erase a surface, several views looking
+// through a floating sheet can.
+constexpr std::uint32_t kCarveWeight = 64;
+
 }  // namespace
 
 TsdfVolume::TsdfVolume(TsdfConfig config) noexcept : config_(config) {
@@ -181,9 +186,9 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
     // zero) inherits the mean depth of its valid 8-neighbors. This heals the
     // small dropouts ARCore raw depth leaves mid-surface - without it the
     // mask flood fragments around every hole and the volume grows a
-    // lattice of holes ("camouflage net" meshes). Holes on a depth step get
-    // a blend of both surfaces; those voxels then fall outside the
-    // truncation band and skip, so the step edge stays clean.
+    // lattice of holes ("camouflage net" meshes). Holes on a depth step stay
+    // holes: the mean of two surfaces is a point in mid-air, and the ray band
+    // around it would integrate as a phantom sheet between them.
     bool has_holes = false;
     for (std::size_t i = 0; i < size_pixels; ++i) {
         const float d = depth_meters[i];
@@ -205,6 +210,8 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                     continue;
                 }
                 double sum = 0.0;
+                float lo = std::numeric_limits<float>::infinity();
+                float hi = 0.0f;
                 std::uint32_t count = 0;
                 for (std::int32_t oy = -1; oy <= 1; ++oy) {
                     const std::int64_t ny = static_cast<std::int64_t>(y) + oy;
@@ -220,11 +227,14 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                                                        static_cast<std::size_t>(nx)];
                         if (std::isfinite(dn) && dn > 0.0f) {
                             sum += static_cast<double>(dn);
+                            lo = std::min(lo, dn);
+                            hi = std::max(hi, dn);
                             ++count;
                         }
                     }
                 }
-                if (count != 0) {
+                if (count != 0 &&
+                    static_cast<double>(hi) - static_cast<double>(lo) <= truncation_) {
                     filled[i] = static_cast<float>(sum / static_cast<double>(count));
                 }
             }
@@ -356,7 +366,42 @@ Result<void, Error> TsdfVolume::integrate(const float* depth_meters,
                 // SDF of the voxel center against the measured surface along
                 // the camera ray: camera-space z distance (pinhole depth).
                 const double sdf_raw = cz - static_cast<double>(d);
-                if (std::fabs(sdf_raw) > mu) {
+                if (sdf_raw < -mu) {
+                    // Free space: the camera sees past this voxel. Voxels an
+                    // earlier frame marked as surface (depth outlier, pose
+                    // drift) are pulled back to "empty"; nothing is allocated
+                    // and the observation count stays untouched. Only real
+                    // measurements carve, never hole-filled pixels.
+                    const float measured =
+                        depth_meters[static_cast<std::size_t>(py) * header.width +
+                                     static_cast<std::size_t>(px)];
+                    if (!std::isfinite(measured) || measured <= 0.0f) {
+                        continue;
+                    }
+                    const auto found =
+                        block_index_.find(pack_block_key(gx >> 4, gy >> 4, gz >> 4));
+                    if (found == block_index_.end()) {
+                        continue;
+                    }
+                    Block& block = blocks_[found->second];
+                    const std::size_t vi = (static_cast<std::size_t>(gz & 15) << 8) |
+                                           (static_cast<std::size_t>(gy & 15) << 4) |
+                                           static_cast<std::size_t>(gx & 15);
+                    const std::uint32_t w_prev = block.weight[vi];
+                    if (w_prev == 0) {
+                        continue;
+                    }
+                    const std::uint32_t w_sum = w_prev + kCarveWeight;
+                    block.sdf[vi] = static_cast<float>(
+                        (static_cast<double>(block.sdf[vi]) * static_cast<double>(w_prev) -
+                         mu * static_cast<double>(kCarveWeight)) /
+                        static_cast<double>(w_sum));
+                    block.weight[vi] = w_sum > kMaxWeight
+                                           ? kMaxWeight
+                                           : static_cast<std::uint16_t>(w_sum);
+                    continue;
+                }
+                if (sdf_raw > mu) {
                     continue;
                 }
                 // Linear weight: 1 at the surface, 0 at the band edge.

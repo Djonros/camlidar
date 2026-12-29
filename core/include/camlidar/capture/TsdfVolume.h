@@ -69,14 +69,19 @@ public:
     static constexpr std::uint32_t kBlockVoxels = TsdfConfig::kBlockDim *
                                                   TsdfConfig::kBlockDim *
                                                   TsdfConfig::kBlockDim;
-    // Weight saturation (uint16): ~64 full-weight integrations.
-    static constexpr std::uint16_t kMaxWeight = 4095;
+    // Weight saturation (uint16): 64 full-weight integrations (255 each).
+    // The previous 4095 saturated after 16 frames, so the volume kept only
+    // the latest pass and followed pose drift instead of averaging it.
+    static constexpr std::uint16_t kMaxWeight = 64 * 255;
     // Per-voxel observation counter saturation (uint16): 65535 frames on
     // one voxel is beyond any real scan length.
     static constexpr std::uint16_t kMaxObs = 65535;
 
     explicit TsdfVolume(TsdfConfig config = {}) noexcept;
 
+    // Already observed voxels in front of a measured surface (z < d - mu)
+    // are pulled towards free space, which clears floating sheets.
+    //
     // Voxel-centric integration of one depth frame (KinectFusion-style):
     // every voxel whose center projects into the frame's depth range band
     // [d - mu, d + mu] accumulates sdf = z_voxel - d_pixel with a linear

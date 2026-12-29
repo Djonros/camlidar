@@ -73,19 +73,27 @@ def rotate_by_quat(qwxyz, v):
     qw, qx, qy, qz = qwxyz
     cross = (qy * v[2] - qz * v[1], qz * v[0] - qx * v[2],
              qx * v[1] - qy * v[0])
-    dot = qx * v[0] + qy * v[1] + qz * v[2]
-    return (v[0] + 2.0 * (qw * cross[0] + (qy * v[2] - qz * v[1]) - dot * v[0]),
-            v[1] + 2.0 * (qw * cross[1] + (qz * v[0] - qx * v[2]) - dot * v[1]),
-            v[2] + 2.0 * (qw * cross[2] + (qx * v[1] - qy * v[0]) - dot * v[2]))
+    # v' = v + 2 * (w * (q x v) + q x (q x v))
+    return (v[0] + 2.0 * (qw * cross[0] + qy * cross[2] - qz * cross[1]),
+            v[1] + 2.0 * (qw * cross[1] + qz * cross[0] - qx * cross[2]),
+            v[2] + 2.0 * (qw * cross[2] + qx * cross[1] - qy * cross[0]))
 
 
 def view_axis(qwxyz_w2c) -> tuple[float, float, float]:
     """The camera forward axis (+Z) in world coordinates.
 
-    R_wc maps camera vectors into world space; the axis is its third
-    column, i.e. rotate (0,0,1) by q_wc.
+    The record stores world->camera, so the axis is (0,0,1) rotated by the
+    inverse (conjugate) quaternion.
     """
-    return rotate_by_quat(qwxyz_w2c, (0.0, 0.0, 1.0))
+    qw, qx, qy, qz = qwxyz_w2c
+    return rotate_by_quat((qw, -qx, -qy, -qz), (0.0, 0.0, 1.0))
+
+
+def camera_center(record: dict) -> tuple[float, float, float]:
+    """Camera position in world coordinates: C = -R^T * t."""
+    return rotate_by_quat(
+        (record["qw"], -record["qx"], -record["qy"], -record["qz"]),
+        (-record["tx"], -record["ty"], -record["tz"]))
 
 
 def axis_angle(a, b) -> float:
@@ -104,8 +112,8 @@ def build_pairs(records: list[dict], max_dist: float,
     for i in range(len(records)):
         for j in range(i + 1, len(records)):
             ri, rj = records[i], records[j]
-            ti = (ri["tx"], ri["ty"], ri["tz"])
-            tj = (rj["tx"], rj["ty"], rj["tz"])
+            ti = camera_center(ri)
+            tj = camera_center(rj)
             qi = (ri["qw"], ri["qx"], ri["qy"], ri["qz"])
             qj = (rj["qw"], rj["qx"], rj["qy"], rj["qz"])
             if center_dist(ti, tj) <= max_dist:

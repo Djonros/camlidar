@@ -217,6 +217,60 @@ TEST_CASE("tsdf: volume clip drops exterior voxels") {
     }
 }
 
+TEST_CASE("tsdf: later views clear a floating phantom surface") {
+    // One outlier frame at 0.7 m, then the real wall at 1.0 m.
+    TsdfVolume volume(TsdfConfig{});
+    const std::uint32_t w = 32, h = 24;
+    const auto phantom = plane_depth(w, h, 0.7f);
+    const auto wall = plane_depth(w, h, 1.0f);
+    const auto header = plane_header(w, h);
+    // A tilted-in near strip keeps the phantom inside the visited box, as
+    // any foreground object does in a real frame.
+    auto mixed = wall;
+    for (std::uint32_t x = 0; x < w; ++x) {
+        mixed[x] = 0.5f;
+    }
+    REQUIRE(volume.integrate(phantom.data(), phantom.size(), header, VolumeClip{}).is_ok());
+    for (int i = 0; i < 10; ++i) {
+        REQUIRE(volume.integrate(mixed.data(), mixed.size(), header, VolumeClip{}).is_ok());
+    }
+    auto mesh = SurfaceExtractor::extract(volume);
+    REQUIRE(mesh.is_ok());
+    std::size_t floating = 0, on_wall = 0;
+    for (std::size_t i = 0; i < mesh.value().vertex_count(); ++i) {
+        const auto& p = mesh.value().vertices()[i].position;
+        if (p.y() < -0.2f) {
+            continue;  // rows of the near strip
+        }
+        // "Behind" remnants of the phantom band end right at 0.7 + mu.
+        floating += p.z() > 0.66f && p.z() < 0.72f ? 1u : 0u;
+        on_wall += std::fabs(p.z() - 1.0f) < 0.002f ? 1u : 0u;
+    }
+    CHECK(floating == 0);
+    CHECK(on_wall > 100);
+}
+
+TEST_CASE("tsdf: a hole on a depth step is not bridged") {
+    // Object at 0.6 m, wall at 1.2 m, one missing column in between.
+    TsdfVolume volume(TsdfConfig{});
+    const std::uint32_t w = 32, h = 24;
+    std::vector<float> depth(static_cast<std::size_t>(w) * h);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            depth[static_cast<std::size_t>(y) * w + x] =
+                x < 16 ? 0.6f : (x == 16 ? 0.0f : 1.2f);
+        }
+    }
+    REQUIRE(volume.integrate(depth.data(), depth.size(), plane_header(w, h), VolumeClip{})
+                .is_ok());
+    auto mesh = SurfaceExtractor::extract(volume);
+    REQUIRE(mesh.is_ok());
+    for (std::size_t i = 0; i < mesh.value().vertex_count(); ++i) {
+        const float z = mesh.value().vertices()[i].position.z();
+        CHECK((z < 0.65f || z > 1.15f));
+    }
+}
+
 TEST_CASE("tsdf: malformed inputs are rejected") {
     TsdfVolume volume(TsdfConfig{});
     const std::uint32_t w = 8, h = 6;

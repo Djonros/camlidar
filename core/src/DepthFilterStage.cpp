@@ -122,6 +122,12 @@ void sanitize_config(DepthFilterConfig& config) noexcept {
     if (!(config.temporal_max_speed_mps > 0.0f)) {
         config.temporal_max_speed_mps = 0.5f;
     }
+    if (!(config.temporal_max_translation_m >= 0.0f)) {
+        config.temporal_max_translation_m = 0.002f;
+    }
+    if (!(config.temporal_max_rotation_rad >= 0.0f)) {
+        config.temporal_max_rotation_rad = 0.0035f;
+    }
     if (!(config.max_camera_speed_mps > 0.0f)) {
         config.max_camera_speed_mps = 2.0f;
     }
@@ -324,7 +330,9 @@ Result<void, Error> DepthFilterStage::register_reference_kernels(compute::CpuBac
 Result<void, Error> DepthFilterStage::set_config(DepthFilterConfig config) noexcept {
     if (!(config.min_dist >= 0.0f) || !(config.max_dist > config.min_dist) ||
         !(config.flying_pixel_abs_m >= 0.0f) || !(config.flying_pixel_rel >= 0.0f) ||
-        !(config.temporal_max_speed_mps > 0.0f) || !(config.max_camera_speed_mps > 0.0f)) {
+        !(config.temporal_max_speed_mps > 0.0f) || !(config.max_camera_speed_mps > 0.0f) ||
+        !(config.temporal_max_translation_m >= 0.0f) ||
+        !(config.temporal_max_rotation_rad >= 0.0f)) {
         return make_unexpected(Error{CoreError::InvalidArgument, 0});
     }
     config_ = config;
@@ -467,6 +475,7 @@ Result<void, Error> DepthFilterStage::process_frame() {
             has_last_pose_ = true;
             last_timestamp_ns_ = cdf3.header.timestamp_ns;
             last_translation_ = cdf3.header.camera_pose.translation;
+            last_rotation_ = cdf3.header.camera_pose.rotation;
             return {};
         }
     }
@@ -487,8 +496,15 @@ Result<void, Error> DepthFilterStage::process_frame() {
     if (config_.temporal_median_enabled) {
         const bool fast_motion =
             has_last_pose_ && speed > static_cast<double>(config_.temporal_max_speed_mps);
-        if (fast_motion) {
-            hist_count_ = 0;  // bypass: too fast for a stable window
+        // Per-pixel windows are only comparable from the same viewpoint.
+        const bool viewpoint_moved =
+            has_last_pose_ &&
+            ((cdf3.header.camera_pose.translation - last_translation_).norm() >
+                 static_cast<double>(config_.temporal_max_translation_m) ||
+             last_rotation_.angularDistance(cdf3.header.camera_pose.rotation) >
+                 static_cast<double>(config_.temporal_max_rotation_rad));
+        if (fast_motion || viewpoint_moved) {
+            hist_count_ = 0;  // bypass: no stable per-pixel window
         } else if (hist_width_ == width && hist_height_ == height && hist_count_ == 2) {
             depth_work_.resize(pixels);
             for (std::size_t i = 0; i < pixels; ++i) {
@@ -609,6 +625,7 @@ Result<void, Error> DepthFilterStage::process_frame() {
     has_last_pose_ = true;
     last_timestamp_ns_ = cdf3.header.timestamp_ns;
     last_translation_ = cdf3.header.camera_pose.translation;
+    last_rotation_ = cdf3.header.camera_pose.rotation;
     return {};
 }
 
@@ -616,7 +633,7 @@ Result<void, Error> DepthFilterStage::on_pause(pipeline::CheckpointWriter& write
     // DFS1 stage state: config, counters, motion baseline, temporal history,
     // splitter state, accumulated output.
     const std::array<std::uint8_t, 4> kStateMarker = {'D', 'F', 'S', '1'};
-    constexpr std::uint32_t kStateVersion = 1;
+    constexpr std::uint32_t kStateVersion = 2;  // 2: + baseline rotation
 
     const std::uint64_t pending_count = static_cast<std::uint64_t>(pending_.size());
     const std::uint64_t output_count = static_cast<std::uint64_t>(output_.size());
@@ -648,6 +665,10 @@ Result<void, Error> DepthFilterStage::on_pause(pipeline::CheckpointWriter& write
     if (!w9) return w9;
     auto w10 = writer.write_pod(tz);
     if (!w10) return w10;
+    const std::array<double, 4> rot = {last_rotation_.x(), last_rotation_.y(),
+                                       last_rotation_.z(), last_rotation_.w()};
+    auto w10r = writer.write_bytes(rot.data(), sizeof(rot));
+    if (!w10r) return w10r;
     auto w11 = writer.write_pod(hist_width_);
     if (!w11) return w11;
     auto w12 = writer.write_pod(hist_height_);
@@ -678,7 +699,7 @@ Result<void, Error> DepthFilterStage::on_pause(pipeline::CheckpointWriter& write
 
 Result<void, Error> DepthFilterStage::on_resume(pipeline::CheckpointReader& reader) {
     const std::array<std::uint8_t, 4> kStateMarker = {'D', 'F', 'S', '1'};
-    constexpr std::uint32_t kStateVersion = 1;
+    constexpr std::uint32_t kStateVersion = 2;
 
     std::array<std::uint8_t, 4> marker{};
     std::uint32_t version = 0;
@@ -701,6 +722,9 @@ Result<void, Error> DepthFilterStage::on_resume(pipeline::CheckpointReader& read
     if (!r1) return r1;
     auto r2 = reader.read_pod(version);
     if (!r2) return r2;
+    if (version != kStateVersion) {
+        return make_unexpected(Error{CoreError::CheckpointMismatch, 21});
+    }
     auto r3 = reader.read_pod(stored_config);
     if (!r3) return r3;
     auto r4 = reader.read_pod(frames_in);
@@ -719,6 +743,9 @@ Result<void, Error> DepthFilterStage::on_resume(pipeline::CheckpointReader& read
     if (!r10) return r10;
     auto r11 = reader.read_pod(tz);
     if (!r11) return r11;
+    std::array<double, 4> rot{};
+    auto r11r = reader.read_bytes(rot.data(), sizeof(rot));
+    if (!r11r) return r11r;
     auto r12 = reader.read_pod(hist_w);
     if (!r12) return r12;
     auto r13 = reader.read_pod(hist_h);
@@ -732,9 +759,6 @@ Result<void, Error> DepthFilterStage::on_resume(pipeline::CheckpointReader& read
 
     if (std::memcmp(marker.data(), kStateMarker.data(), marker.size()) != 0) {
         return make_unexpected(Error{CoreError::CheckpointMismatch, 20});
-    }
-    if (version != kStateVersion) {
-        return make_unexpected(Error{CoreError::CheckpointMismatch, 21});
     }
     const std::uint64_t hist_size = static_cast<std::uint64_t>(hist_w) * hist_h;
     if (hist_count > 2 || pending_count > (64u * 1024u * 1024u) ||
@@ -784,6 +808,7 @@ Result<void, Error> DepthFilterStage::on_resume(pipeline::CheckpointReader& read
     last_translation_ =
         Eigen::Vector3d(std::bit_cast<double>(tx), std::bit_cast<double>(ty),
                         std::bit_cast<double>(tz));
+    last_rotation_ = Eigen::Quaterniond(rot[3], rot[0], rot[1], rot[2]);
     hist_width_ = hist_w;
     hist_height_ = hist_h;
     hist_count_ = hist_count;

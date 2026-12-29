@@ -145,7 +145,7 @@ Zero-copy: id-based контракт; ручки CVMetalTextureCache/AHardwareBu
   `Camera.getTextureIntrinsics()`, масштабированные к размеру depth-картинки
   по официальной формуле сэмпла raw_depth_java; pose камеры ARCore
   (OpenGL-конвенция −Z вперёд) конвертируется композицией с флипом
-  diag(1,−1,−1) — кватернион `q ⊗ (s,0,0,s)`, s=√½ — в конвенцию ядра +Z
+  diag(1,−1,−1) — кватернион `q ⊗ (1,0,0,0)` (xyzw, 180° вокруг X) — в конвенцию ядра +Z
   вперёд, Y вниз). JNI-сессия фьюжна (CamlidarCapture.cpp → FusionStage):
   start/addFrame/stats/vertices/indices/export/setVolume/framesStored/reprocess;
   превью — GL_POINTS/треугольники в GLSurfaceView (бесплатно), экспорт PLY/OBJ

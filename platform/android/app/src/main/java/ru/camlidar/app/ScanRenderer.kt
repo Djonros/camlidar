@@ -13,7 +13,9 @@ import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
+import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
@@ -212,10 +214,28 @@ class ScanRenderer(
     @Volatile private var lastValidRatio = 0.0
     @Volatile private var autoProfileResolved = false
     private var framesSinceDistance = 0
+    // Frames skipped after Start while Auto waits for a usable distance.
+    private var autoWaitFrames = 0
+    // The user tapped a scan centre: Start must not move it.
+    @Volatile private var volumePinned = false
 
     private val viewMatrix = FloatArray(16)
     private val projMatrix = FloatArray(16)
     private var haveArMvp = false
+
+    // Live camera picture behind the mesh: without it the user aims and taps
+    // blind. The OES texture is the one ARCore already renders into.
+    private var backgroundProgram = 0
+    private var backgroundPosHandle = 0
+    private var backgroundUvHandle = 0
+    private var backgroundTexHandle = 0
+    private val backgroundNdc = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+    private val backgroundUv = FloatArray(8)
+    private val backgroundPosBuffer: FloatBuffer = directFloats(8).apply {
+        put(backgroundNdc)
+        position(0)
+    }
+    private val backgroundUvBuffer: FloatBuffer = directFloats(8)
 
     private var gizmoProgram = 0
     private var gizmoPosHandle = 0
@@ -303,6 +323,7 @@ class ScanRenderer(
         }
         val s: Session = try {
             val fresh = Session(context)
+            selectCameraConfig(fresh)
             // Google raw-depth recipe (3D reconstruction): raw depth carries
             // higher per-pixel accuracy plus a confidence map; AUTOMATIC
             // smooths and interpolates, which mushed the laptop scan.
@@ -310,6 +331,9 @@ class ScanRenderer(
             val config = fresh.config
             config.depthMode =
                 if (rawDepthMode) Config.DepthMode.RAW_DEPTH_ONLY else Config.DepthMode.AUTOMATIC
+            // The ARCore default is fixed focus, which blurs objects at
+            // 0.3-0.5 m: worse depth-from-motion and worse keyframe photos.
+            config.focusMode = Config.FocusMode.AUTO
             fresh.configure(config)
             fresh
         } catch (e: Exception) {
@@ -347,6 +371,29 @@ class ScanRenderer(
         captureState = CaptureState.IDLE
         postCaptureState()
         ensureFusionSession()
+    }
+
+    // The default CPU image is 640x480, too small for photogrammetry from the
+    // keyframe track. Take the largest one up to 1920 px, but only among
+    // configs that keep depth sensor, frame rate and GPU texture unchanged.
+    private fun selectCameraConfig(s: Session) {
+        try {
+            val current = s.cameraConfig
+            val best = s.getSupportedCameraConfigs(CameraConfigFilter(s))
+                .filter {
+                    it.cameraId == current.cameraId &&
+                        it.depthSensorUsage == current.depthSensorUsage &&
+                        it.fpsRange == current.fpsRange &&
+                        it.textureSize == current.textureSize &&
+                        maxOf(it.imageSize.width, it.imageSize.height) <= 1920
+                }
+                .maxByOrNull { it.imageSize.width * it.imageSize.height }
+            if (best != null) {
+                s.cameraConfig = best
+            }
+        } catch (_: Exception) {
+            // Optional improvement: the default config still scans.
+        }
     }
 
     // Discards a broken session: null it under the lock so the GL thread
@@ -409,6 +456,10 @@ class ScanRenderer(
         }
         if (cameraTextureSession !== s) {
             s.setCameraTextureName(cameraTextureId)
+            // onSurfaceChanged may have run before this session existed.
+            if (viewportW > 1 && viewportH > 1) {
+                s.setDisplayGeometry(rotation0, viewportW, viewportH)
+            }
             cameraTextureSession = s
         }
     }
@@ -482,8 +533,9 @@ class ScanRenderer(
         // create it here so ARMED frames land somewhere. An existing
         // session is never replaced - Start continues the current cloud.
         ensureFusionSession()
+        val frames = CamlidarCapture.scanStats()?.getOrNull(0) ?: 0L
+        autoWaitFrames = 0
         if (profileSize == CamlidarCapture.PROFILE_AUTO && !autoProfileResolved) {
-            val frames = CamlidarCapture.scanStats()?.getOrNull(0) ?: 0L
             if (frames > 0L) {
                 // Continuing an existing cloud: keep its lattice.
                 autoProfileResolved = true
@@ -507,7 +559,10 @@ class ScanRenderer(
         }
         // Object mode integrates the tap-seeded continuity mask; letting the
         // clip sphere re-enable itself on Start would slice the object.
-        pendingAutoCenter = !objectMode
+        // Continuing a cloud or a tapped centre keeps the sphere: moving it
+        // would clip the rest of the object away.
+        pendingAutoCenter =
+            !objectMode && !(volume.enabled && (frames > 0L || volumePinned))
         // P1: arm the keyframe track with the session (JNI creates the track
         // instance in scanStart); the writer thread picks jobs from here on.
         if (keyframeTrackEnabled) {
@@ -713,6 +768,7 @@ class ScanRenderer(
         lastValidRatio = 0.0
         framesSinceDistance = 0
         autoProfileResolved = false
+        volumePinned = false
         // The fresh native session has no seed; sync the Kotlin flag so the
         // next tap in object mode plants a new one.
         objectSeeded = false
@@ -753,6 +809,10 @@ class ScanRenderer(
         positionHandle = GLES20.glGetAttribLocation(program, "a_position")
         normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
         mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
+        backgroundProgram = buildBackgroundProgram()
+        backgroundPosHandle = GLES20.glGetAttribLocation(backgroundProgram, "a_position")
+        backgroundUvHandle = GLES20.glGetAttribLocation(backgroundProgram, "a_uv")
+        backgroundTexHandle = GLES20.glGetUniformLocation(backgroundProgram, "u_texture")
         gizmoProgram = buildGizmoProgram()
         gizmoPosHandle = GLES20.glGetAttribLocation(gizmoProgram, "a_position")
         gizmoMvpHandle = GLES20.glGetUniformLocation(gizmoProgram, "u_mvp")
@@ -804,6 +864,8 @@ class ScanRenderer(
             return
         }
 
+        drawBackground(frame)
+
         val camera = frame.camera
         val tracking = camera.trackingState == TrackingState.TRACKING
         haveArMvp = false
@@ -821,14 +883,16 @@ class ScanRenderer(
             postCaptureState()
         }
 
-        if (tracking && captureState != CaptureState.IDLE) {
+        // Sampled in IDLE too: distance hint, taps and the Auto profile need
+        // depth before Start. Fusion itself is gated on CAPTURING inside.
+        if (tracking) {
             try {
                 sampleAndMaybeFuse(frame)
             } catch (e: NotTrackingException) {
                 // Tracking dropped mid-frame: skip this frame.
             }
         }
-        handlePendingTap()
+        handlePendingTap(frame)
         updatePreview()
         publishStats(tracking = tracking, capturing = captureState == CaptureState.CAPTURING)
         if (!haveArMvp) {
@@ -958,9 +1022,14 @@ class ScanRenderer(
                             if (confidenceBytes.size < pixels) {
                                 confidenceBytes = ByteArray(pixels)
                             }
+                            // Rows may be padded, same as the depth plane.
                             val cb = confImage.planes[0].buffer
-                            cb.position(0)
-                            cb.get(confidenceBytes, 0, pixels)
+                            val stride = confImage.planes[0].rowStride
+                            for (y in 0 until height) {
+                                cb.position(y * stride)
+                                cb.get(confidenceBytes, y * width, width)
+                            }
+                            confidence = confidenceBytes
                         }
                     }
                 } catch (e: NotYetAvailableException) {
@@ -972,7 +1041,13 @@ class ScanRenderer(
             // third every N frames. Feeds the closer/farther line and the
             // one-shot Auto resolution; the sort is cheap at 2 Hz.
             framesSinceDistance++
-            if (framesSinceDistance >= DISTANCE_INTERVAL_FRAMES && valid >= 1000) {
+            // Auto must be resolved BEFORE the first frame is fused: later the
+            // voxel size is locked in, and Auto silently stayed on Medium.
+            val autoPending = captureState == CaptureState.CAPTURING &&
+                profileSize == CamlidarCapture.PROFILE_AUTO && !autoProfileResolved
+            if ((autoPending || framesSinceDistance >= DISTANCE_INTERVAL_FRAMES) &&
+                valid >= 1000
+            ) {
                 framesSinceDistance = 0
                 val medianMm = ArCoreMath.medianCentralThird(lastDepthMm, width, height)
                 if (medianMm > 0.0) {
@@ -1005,6 +1080,12 @@ class ScanRenderer(
                         postProfileInfo(info)
                     }
                 }
+            }
+
+            if (autoPending && !autoProfileResolved && autoWaitFrames < AUTO_MAX_WAIT_FRAMES) {
+                // Too little depth to measure the distance: wait, bounded.
+                autoWaitFrames++
+                return@use
             }
 
             if (pendingAutoCenter) {
@@ -1086,14 +1167,25 @@ class ScanRenderer(
         )
     }
 
-    private fun handlePendingTap() {
+    private fun handlePendingTap(frame: Frame) {
         val tap = pendingTap ?: return
         pendingTap = null
         if (lastDepthW <= 0 || lastDepthH <= 0 || lastCorePose.size != 7) {
             return
         }
-        val dx = (tap.first / lastViewW.toFloat() * lastDepthW).toInt()
-        val dy = (tap.second / lastViewH.toFloat() * lastDepthH).toInt()
+        // The depth image is in sensor (landscape) orientation while the view
+        // is portrait and cropped: ARCore owns that mapping. Scaling view
+        // pixels directly put the seed on a different part of the scene.
+        val uv = FloatArray(2)
+        frame.transformCoordinates2d(
+            Coordinates2d.VIEW, floatArrayOf(tap.first, tap.second),
+            Coordinates2d.TEXTURE_NORMALIZED, uv,
+        )
+        if (uv[0] < 0f || uv[1] < 0f || uv[0] >= 1f || uv[1] >= 1f) {
+            return
+        }
+        val dx = (uv[0] * lastDepthW).toInt()
+        val dy = (uv[1] * lastDepthH).toInt()
         var bestX = -1
         var bestY = -1
         var bestDist = Int.MAX_VALUE
@@ -1148,6 +1240,7 @@ class ScanRenderer(
             mainHandler.post { onObjectSeed(true) }
             return
         }
+        volumePinned = true
         applyVolume(
             VolumeState(
                 enabled = true,
@@ -1332,10 +1425,16 @@ class ScanRenderer(
     // applied) into the track's world->camera record (wxyz, spec §4a):
     // q_wc = conj(q_cw), t_wc = -R_wc * t_cw.
     private fun keyframePoseW2c(corePose: DoubleArray): DoubleArray {
-        val qx = -corePose[0]
-        val qy = -corePose[1]
-        val qz = -corePose[2]
-        val qw = corePose[3]
+        // ARCore quaternions are float32; the core track rejects |q| - 1
+        // above 1e-6.
+        val norm = kotlin.math.sqrt(
+            corePose[0] * corePose[0] + corePose[1] * corePose[1] +
+                corePose[2] * corePose[2] + corePose[3] * corePose[3],
+        )
+        val qx = -corePose[0] / norm
+        val qy = -corePose[1] / norm
+        val qz = -corePose[2] / norm
+        val qw = corePose[3] / norm
         // t_wc = R_wc * (-t_cw) where R_wc is the conj rotation.
         val tx = -corePose[4]
         val ty = -corePose[5]
@@ -1581,6 +1680,67 @@ class ScanRenderer(
         mainHandler.post { onError(message) }
     }
 
+    private fun directFloats(count: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    private fun drawBackground(frame: Frame) {
+        if (backgroundProgram == 0 || cameraTextureId == 0 || frame.timestamp == 0L) {
+            return
+        }
+        frame.transformCoordinates2d(
+            Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, backgroundNdc,
+            Coordinates2d.TEXTURE_NORMALIZED, backgroundUv,
+        )
+        backgroundUvBuffer.position(0)
+        backgroundUvBuffer.put(backgroundUv)
+        backgroundUvBuffer.position(0)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthMask(false)
+        GLES20.glUseProgram(backgroundProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
+        GLES20.glUniform1i(backgroundTexHandle, 0)
+        GLES20.glVertexAttribPointer(
+            backgroundPosHandle, 2, GLES20.GL_FLOAT, false, 0, backgroundPosBuffer,
+        )
+        GLES20.glVertexAttribPointer(
+            backgroundUvHandle, 2, GLES20.GL_FLOAT, false, 0, backgroundUvBuffer,
+        )
+        GLES20.glEnableVertexAttribArray(backgroundPosHandle)
+        GLES20.glEnableVertexAttribArray(backgroundUvHandle)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(backgroundPosHandle)
+        GLES20.glDisableVertexAttribArray(backgroundUvHandle)
+        GLES20.glDepthMask(true)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    }
+
+    private fun buildBackgroundProgram(): Int {
+        val vertex = """
+            attribute vec2 a_position;
+            attribute vec2 a_uv;
+            varying vec2 v_uv;
+            void main() {
+                gl_Position = vec4(a_position, 0.0, 1.0);
+                v_uv = a_uv;
+            }
+        """.trimIndent()
+        val fragment = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            uniform samplerExternalOES u_texture;
+            varying vec2 v_uv;
+            void main() {
+                gl_FragColor = texture2D(u_texture, v_uv);
+            }
+        """.trimIndent()
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, compileShader(GLES20.GL_VERTEX_SHADER, vertex))
+        GLES20.glAttachShader(p, compileShader(GLES20.GL_FRAGMENT_SHADER, fragment))
+        GLES20.glLinkProgram(p)
+        return p
+    }
+
     private fun drawCloud() {
         val vb = vertexBuffer ?: return
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
@@ -1791,6 +1951,7 @@ class ScanRenderer(
         private const val STATS_INTERVAL_MS = 250L
         private const val PREVIEW_INTERVAL_MS = 250L
         private const val DISTANCE_INTERVAL_FRAMES = 15
+        private const val AUTO_MAX_WAIT_FRAMES = 60
 
         // Status budget: after this many fresh-session attempts the error
         // stays on screen (with "stopped") and retries stop until a
