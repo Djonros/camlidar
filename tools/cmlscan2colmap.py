@@ -53,6 +53,7 @@ POSE_CONVENTION = "camera_to_world"
 ROTATION_ORDER = "xyzw"
 QUATERNION_NORM_TOLERANCE = 1e-6
 KEYFRAME_META_BYTES = 120
+INTRINSICS_DRIFT_TOLERANCE = 0.05  # share of the image width
 # Guided-matching pair gates (docs §6, priors pipeline): meters / radians.
 PRIOR_PAIR_MAX_CENTER_DIST_M = 0.15
 PRIOR_PAIR_MAX_AXIS_ANGLE_RAD = math.radians(20.0)
@@ -239,14 +240,20 @@ def load_keyframe_track(meta: dict, payloads: dict[str, bytes]) -> list[dict]:
         records.append(parsed)
     first = records[0]
     for r in records[1:]:
-        _require(_intrinsics_track_equal(first, r),
+        _require(r["width"] == first["width"] and r["height"] == first["height"],
+                 "keyframe track image sizes differ across records")
+    # Autofocus shifts the focal length slightly from frame to frame. COLMAP
+    # gets one shared camera: use the median, reject only real mismatches.
+    shared = {}
+    for key in ("fx", "fy", "cx", "cy"):
+        values = sorted(r[key] for r in records)
+        shared[key] = values[len(values) // 2]
+        limit = INTRINSICS_DRIFT_TOLERANCE * first["width"]
+        _require(all(abs(v - shared[key]) <= limit for v in values),
                  "keyframe track intrinsics differ across records")
+    for r in records:
+        r.update(shared)
     return records
-
-
-def _intrinsics_track_equal(a: dict, b: dict) -> bool:
-    keys = ("fx", "fy", "cx", "cy", "width", "height")
-    return all(a[k] == b[k] for k in keys)
 
 
 def select_keyframes(meta: dict, payloads: dict[str, bytes]) -> list[dict]:
@@ -366,7 +373,8 @@ def write_cameras_txt(path: Path, intr: dict) -> None:
 
 def format_images_txt(image_id: int, quat_wc, t_wc, camera_id: int,
                       name: str) -> str:
-    qw, qx, qy, qz = quat_wc
+    # quat_wc comes from cam_to_world_to_world_to_cam in (x, y, z, w) order.
+    qx, qy, qz, qw = quat_wc
     tx, ty, tz = t_wc
     return (f"{image_id} {qw:.10g} {qx:.10g} {qy:.10g} {qz:.10g} "
             f"{tx:.10g} {ty:.10g} {tz:.10g} {camera_id} {name}\n\n")
@@ -411,8 +419,8 @@ def write_sparse_prior(out_dir: Path, intr: dict, keyframes: list[dict]) -> Path
         quat_wc, t_wc = cam_to_world_to_world_to_cam(kf["quat"], kf["trans"])
         chunks.append(format_images_txt(image_id, quat_wc, t_wc, CAMERA_ID,
                                         kf["rel"]))
-        qwc_str = " ".join(f"{v:.16g}" for v in (quat_wc[0], quat_wc[1],
-                                                 quat_wc[2], quat_wc[3],
+        qwc_str = " ".join(f"{v:.16g}" for v in (quat_wc[3], quat_wc[0],
+                                                 quat_wc[1], quat_wc[2],
                                                  t_wc[0], t_wc[1], t_wc[2]))
         frame_lines.append(
             f"{image_id} 1 {qwc_str} 1 CAMERA 1 {image_id}")
@@ -626,7 +634,7 @@ def self_test() -> int:
           quat_norm_error((0.0, 0.0, 0.0, 1.5)) > QUATERNION_NORM_TOLERANCE)
 
     # images.txt record shape: qw-first, blank second line.
-    record = format_images_txt(1, (1.0, 0.0, 0.0, 0.0), (0.1, 0.2, 0.3),
+    record = format_images_txt(1, (0.0, 0.0, 0.0, 1.0), (0.1, 0.2, 0.3),
                                CAMERA_ID, "000000.png")
     lines = record.split("\n")
     check("images.txt record shape",

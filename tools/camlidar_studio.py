@@ -349,7 +349,8 @@ class Studio:
 
     def stage_feature_extractor(self) -> None:
         self.db = self.work / "database.db"
-        if self.db.exists():
+        # A resumed run still needs the features and matches stored here.
+        if self.db.exists() and not self.done("feature_extractor"):
             self.db.unlink()
         self.run("feature_extractor", [
             self.colmap, "feature_extractor",
@@ -357,11 +358,21 @@ class Studio:
             "--image_path", str(self.dataset / "images"),
             "--ImageReader.camera_model", "PINHOLE",
             "--ImageReader.single_camera", "1",
+            # Device calibration instead of COLMAP's focal length guess.
+            "--ImageReader.camera_params", self._camera_params(),
             "--FeatureExtraction.use_gpu", "0",
             "--FeatureExtraction.max_image_size", "3200",
             "--SiftExtraction.peak_threshold",
             str(self.preset["peak_threshold"]),
         ])
+
+    def _camera_params(self) -> str:
+        """fx,fy,cx,cy from the exported cameras.txt."""
+        text = (self.dataset / "cameras.txt").read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if line.strip() and not line.startswith("#"):
+                return ",".join(line.split()[4:8])
+        raise StageFailed("cameras.txt has no camera record")
 
     def stage_matching(self) -> None:
         if not self.priors_used:
@@ -458,9 +469,19 @@ class Studio:
 
     @staticmethod
     def _pick_model(sparse: Path) -> Path:
+        """The largest reconstruction: the mapper writes every disconnected
+        fragment as its own numbered model, the last one is often tiny."""
         numbered = [p for p in sparse.iterdir() if p.is_dir()
                     and p.name.isdigit()]
-        return max(numbered, key=lambda p: int(p.name)) if numbered else sparse
+
+        def registered_bytes(model: Path) -> int:
+            return max((f.stat().st_size for f in
+                        (model / "images.bin", model / "images.txt")
+                        if f.is_file()), default=0)
+
+        return max(numbered, key=lambda p: (registered_bytes(p),
+                                            -int(p.name))) \
+            if numbered else sparse
 
     def _triangulator_report(self) -> None:
         """Registered share + reprojection + Sim(3) scale vs priors."""
@@ -673,7 +694,7 @@ class Studio:
         # unique texcoord to keep the atlas mapping exact).
         uv = tc.reshape(-1, 2)
         uv_unique, inverse = np.unique(uv, axis=0, return_inverse=True)
-        obj_lines = [f"mtllib mesh.mtl", "o camlidar"]
+        obj_lines = ["mtllib mesh.mtl", "o camlidar", "usemtl camlidar"]
         for x, y, z in vertices:
             obj_lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
         for u, v in uv_unique:

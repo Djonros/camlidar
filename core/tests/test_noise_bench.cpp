@@ -640,7 +640,7 @@ TEST_CASE("bench: TSDF update-rule audit (direct probes)") {
 
     // Probe C: weight saturation and the post-saturation memory horizon.
     TsdfVolume vol2(TsdfConfig{0.008f, 0.032f});
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 100; ++i) {
         integrate_const(vol2, 0.600);
     }
     const VoxelRead s = read_voxel(vol2, px, py, pz);
@@ -667,7 +667,7 @@ TEST_CASE("bench: TSDF update-rule audit (direct probes)") {
     CHECK(e.weight == TsdfVolume::kMaxWeight);
     CHECK(std::fabs(static_cast<double>(e.sdf) - exp_final) < 2e-5);
     std::printf("probe C saturation: W caps at %u after %u full-weight frames "
-                "(kMaxWeight=4095, w_new=%u/frame); then d=0.620 (target sdf "
+                "(kMaxWeight=16320, w_new=%u/frame); then d=0.620 (target sdf "
                 "-16mm, w_new=%.0f): V after 10/32/100 frames = %.4f/%.4f/%.4f mm "
                 "(exponential window W/(W+w_new) ~ %.0f frames; predicted final "
                 "%.4f mm)\n",
@@ -726,14 +726,14 @@ TEST_CASE("bench: fused surface roughness vs sigma/sqrt(N_eff)") {
                                        static_cast<double>(wi.surface_count)
                                  : 0.0;
         std::printf(
-            "   weights: observed=%zu (w>=25: %.1f%%, W=4095: %.1f%%) | surface "
+            "   weights: observed=%zu (w>=25: %.1f%%, W=max: %.1f%%) | surface "
             "(|sdf|<=4mm) n=%zu median=%.0f p10=%.0f p90=%.0f (w>=25: %.1f%%, "
-            "W=4095: %.1f%%) | n_obs med=%.0f p10=%.0f p90=%.0f\n",
+            "W=max: %.1f%%) | n_obs med=%.0f p10=%.0f p90=%.0f\n",
             wi.observed, ge25, sat, wi.surface_count, wi.surface_median,
             wi.surface_p10, wi.surface_p90, s_ge25, s_sat,
             wi.surface_obs_median, wi.surface_obs_p10, wi.surface_obs_p90);
         std::printf("   buckets 1-15: %zu | 16-63: %zu | 64-255: %zu | 256-1023: %zu "
-                    "| 1024-4094: %zu | 4095: %zu\n",
+                    "| 1024-max: %zu | max: %zu\n",
                     wi.buckets[0], wi.buckets[1], wi.buckets[2], wi.buckets[3],
                     wi.buckets[4], wi.buckets[5]);
         const double n_eff = r.n_eff > 0.0 ? r.n_eff : 1.0;
@@ -805,6 +805,7 @@ TEST_CASE("bench: fused surface roughness vs sigma/sqrt(N_eff)") {
         CHECK(runs[4].band[b].sd_mm < 18.0);
     }
     CHECK(runs[1].weights.saturated == 0);
-    CHECK(runs[2].weights.surface_saturated > 0);
+    // 48 frames must still average every sample (64 full-weight horizon).
+    CHECK(runs[2].weights.surface_saturated == 0);
     CHECK(runs[3].weights.surface_saturated > 0);
 }

@@ -1151,7 +1151,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddKeyframe(JNIEnv* env, jobject /*thiz
     }
     const jsize pose_len = env->GetArrayLength(pose_wxyz);
     const jsize intr_len = env->GetArrayLength(intrinsics);
-    if (pose_len < 7 || intr_len < 6) {
+    if (pose_len < 7 || intr_len < 4) {  // fx, fy, cx, cy
         return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 1});
     }
     camlidar::capture::KeyframeRecord record;
@@ -1167,8 +1167,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddKeyframe(JNIEnv* env, jobject /*thiz
     record.translation[0] = pose[4];
     record.translation[1] = pose[5];
     record.translation[2] = pose[6];
-    jdouble intr[6];
-    env->GetDoubleArrayRegion(intrinsics, 0, 6, intr);
+    jdouble intr[4];
+    env->GetDoubleArrayRegion(intrinsics, 0, 4, intr);
     record.fx = intr[0];
     record.fy = intr[1];
     record.cx = intr[2];
@@ -1286,6 +1286,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
         }
         local.push_back(static_cast<std::uint8_t>(name.size()));
         local.push_back(0);
+        local.insert(local.end(), {0, 0});  // extra field length
         local.insert(local.end(), name.begin(), name.end());
         const std::uint32_t local_offset = running;
         std::fwrite(local.data(), 1, local.size(), f);
@@ -1330,9 +1331,11 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
     std::fwrite(cd.data(), 1, cd.size(), f);
     running += static_cast<std::uint32_t>(cd.size());
     eocd.insert(eocd.end(), {0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0});
-    eocd.push_back(static_cast<std::uint8_t>(count & 0xFF));
-    eocd.push_back(static_cast<std::uint8_t>((count >> 8) & 0xFF));
-    eocd.insert(eocd.end(), {0, 0, 0, 0});
+    // Entries on this disk, then entries in total.
+    for (int i = 0; i < 2; ++i) {
+        eocd.push_back(static_cast<std::uint8_t>(count & 0xFF));
+        eocd.push_back(static_cast<std::uint8_t>((count >> 8) & 0xFF));
+    }
     for (int b = 0; b < 4; ++b) {
         eocd.push_back(static_cast<std::uint8_t>(
             ((running - cd_offset) >> (8 * b)) & 0xFF));

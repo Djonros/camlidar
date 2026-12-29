@@ -24,8 +24,9 @@
 //      Neighbours that are holes (0) or non-finite are skipped, as are
 //      image borders (same hole semantics as near_discontinuity).
 //   4. temporal median over 3 frames (opt-in): active only with a full
-//      window; camera speed above temporal_max_speed_mps bypasses the
-//      median and resets the history.
+//      window; camera speed above temporal_max_speed_mps, or a pose step
+//      above temporal_max_translation_m / temporal_max_rotation_rad,
+//      bypasses the median and resets the history.
 //   5. frame gate: the whole frame is dropped when tracking != Normal or
 //      camera speed (consecutive frame poses/timestamps) exceeds
 //      max_camera_speed_mps.
@@ -111,6 +112,13 @@ struct DepthFilterConfig {
     // 4. temporal median over 3 frames; bypassed above this speed (m/s).
     bool temporal_median_enabled = false;
     float temporal_max_speed_mps = 0.5f;
+    // The median compares equal pixel indices, so it is only valid while the
+    // camera stands still. Any larger pose change between consecutive frames
+    // resets the window: otherwise depth from an older viewpoint is fused
+    // under the current pose. 2 mm / 0.2 deg stay below about half a depth
+    // pixel. The keyframe gate (1 cm / 1 deg) alone exceeds both.
+    float temporal_max_translation_m = 0.002f;
+    float temporal_max_rotation_rad = 0.0035f;
     // 5. frame gate.
     bool frame_gate_enabled = true;
     float max_camera_speed_mps = 2.0f;
@@ -205,6 +213,7 @@ private:
     bool has_last_pose_ = false;
     std::uint64_t last_timestamp_ns_ = 0;
     Eigen::Vector3d last_translation_{Eigen::Vector3d::Zero()};
+    Eigen::Quaterniond last_rotation_{Eigen::Quaterniond::Identity()};
 
     std::uint32_t frames_in_ = 0;
     std::uint32_t frames_gated_ = 0;

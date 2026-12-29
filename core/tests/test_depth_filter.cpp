@@ -330,6 +330,35 @@ TEST_CASE("temporal median bypasses under fast camera motion") {
     CHECK(std::isnan(planes[2][spike]));  // raw spike, not medianed to 1.0
 }
 
+TEST_CASE("temporal median never mixes depth from different viewpoints") {
+    // Keyframe stream of a slow handheld scan: 1 cm (or 1 deg) per frame at
+    // 0.1 m/s, well below temporal_max_speed_mps. The depth ramps with the
+    // motion, so a per-pixel median would return the PREVIOUS frame's depth
+    // under the current pose.
+    const std::uint32_t w = 4, h = 3;
+    DepthFilterConfig config;
+    config.confidence_gate_enabled = false;
+    config.temporal_median_enabled = true;
+    for (const bool rotate : {false, true}) {
+        DepthFilterStage stage(config);
+        for (int i = 0; i < 4; ++i) {
+            const std::vector<float> depth(w * h, 1.0f - 0.01f * static_cast<float>(i));
+            DepthFrame frame = make_frame(w, h, depth, i * 3 * kFrameNs,
+                                          Eigen::Vector3d(0, 0, rotate ? 0.0 : 0.01 * i));
+            if (rotate) {
+                frame.header.camera_pose.rotation = Eigen::Quaterniond(
+                    Eigen::AngleAxisd(0.0175 * i, Eigen::Vector3d::UnitY()));
+            }
+            feed(stage, encode3(frame, nullptr, TrackingState::Normal));
+        }
+        const auto planes = decode_output(stage.filtered_bytes(), w, h);
+        REQUIRE(planes.size() == 4);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(planes[i][5] == 1.0f - 0.01f * static_cast<float>(i));
+        }
+    }
+}
+
 TEST_CASE("frame gate drops non-normal tracking and fast-motion frames") {
     const std::uint32_t w = 4, h = 3;
     std::vector<float> depth(w * h, 1.0f);
