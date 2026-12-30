@@ -77,6 +77,41 @@ double surface_distance(const Vector3d& p) {
     return std::min(std::fabs(box), std::fabs(p.y()));
 }
 
+// Similarity that brings the points onto the known surfaces. The scale is
+// free: it comes from the priors, whose camera path is off by a few percent.
+Eigen::Affine3d fit_to_scene(std::vector<Vector3d> points) {
+    Eigen::Affine3d total = Eigen::Affine3d::Identity();
+    for (int it = 0; it < 60; ++it) {
+        Eigen::Matrix<double, 7, 7> h = Eigen::Matrix<double, 7, 7>::Identity() * 1e-6;
+        Eigen::Matrix<double, 7, 1> g = Eigen::Matrix<double, 7, 1>::Zero();
+        for (const Vector3d& p : points) {
+            const double d = surface_distance(p);
+            Vector3d n;
+            for (int a = 0; a < 3; ++a) {
+                n[a] = (surface_distance(p + Vector3d::Unit(a) * 1e-5) - d) / 1e-5;
+            }
+            const double w = 1.0 / (1.0 + d * d / 2.5e-5);
+            Eigen::Matrix<double, 7, 1> j;
+            j << p.cross(n), n, n.dot(p);
+            h += w * j * j.transpose();
+            g += w * d * j;
+        }
+        const Eigen::Matrix<double, 7, 1> dx = -h.ldlt().solve(g);
+        const Vector3d w = dx.head<3>();
+        Eigen::Affine3d step = Eigen::Affine3d::Identity();
+        if (w.norm() > 1e-12) {
+            step.linear() = Eigen::AngleAxisd(w.norm(), w.normalized()).toRotationMatrix();
+        }
+        step.linear() *= 1.0 + dx[6];
+        step.translation() = dx.segment<3>(3);
+        for (Vector3d& p : points) {
+            p = step * p;
+        }
+        total = step * total;
+    }
+    return total;
+}
+
 std::vector<PhotoFrame> render(int count, bool textured) {
     std::vector<PhotoFrame> frames;
     for (int i = 0; i < count; ++i) {
@@ -132,6 +167,8 @@ PhotoReconstructConfig small_config() {
     PhotoReconstructConfig config;
     config.depth_width = 320;
     config.max_depth_views = 10;
+    config.object_views = 12;
+    config.object_pixels = 60000;
     return config;
 }
 
@@ -141,55 +178,69 @@ TEST_CASE("photo reconstruct: recovers focal, poses and shape from bad priors") 
     const auto frames = render(20, true);
     PhotoReconstructStats stats;
     PhotoReconstructControl control;
+    camlidar::geometry::Mesh scene;
     const auto mesh =
-        camlidar::capture::reconstruct_photos(frames, small_config(), &stats, &control);
+        camlidar::capture::reconstruct_photos(frames, small_config(), &stats, &control, &scene);
     REQUIRE(mesh.is_ok());
     CHECK(control.permille.load() == 1000);
     CHECK(stats.frames_used == 20);
     CHECK(stats.reprojection_px < 1.0);
     CHECK(std::fabs(stats.focal_refined - kFocal) < 0.03 * kFocal);
 
-    // The world frame follows the biased priors, so allow a rigid offset:
-    // align on the known scene with a few point-to-surface steps.
+    CHECK(stats.object_isolated);
+
+    // The world frame follows the biased priors: align the scene to the known
+    // surfaces first, then apply the same motion to the object.
     std::vector<Vector3d> points;
-    const auto& m = mesh.value();
-    for (std::size_t i = 0; i < m.vertex_count(); i += 5) {
-        points.push_back(m.vertices()[i].position.cast<double>());
+    for (std::size_t i = 0; i < scene.vertex_count(); i += 5) {
+        points.push_back(scene.vertices()[i].position.cast<double>());
     }
     REQUIRE(points.size() > 500);
-    for (int it = 0; it < 60; ++it) {
-        Eigen::Matrix<double, 6, 6> h = Eigen::Matrix<double, 6, 6>::Identity() * 1e-6;
-        Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
-        for (const Vector3d& p : points) {
-            const double d = surface_distance(p);
-            Vector3d n;
-            for (int a = 0; a < 3; ++a) {
-                n[a] = (surface_distance(p + Vector3d::Unit(a) * 1e-5) - d) / 1e-5;
-            }
-            const double w = 1.0 / (1.0 + d * d / 2.5e-5);
-            Eigen::Matrix<double, 6, 1> j;
-            j << p.cross(n), n;
-            h += w * j * j.transpose();
-            g += w * d * j;
-        }
-        const Eigen::Matrix<double, 6, 1> dx = -h.ldlt().solve(g);
-        const Vector3d w = dx.head<3>();
-        for (Vector3d& p : points) {
-            p += w.cross(p) + dx.tail<3>();
-        }
-    }
+    const Eigen::Affine3d align = fit_to_scene(points);
+    const double scale = std::cbrt(align.linear().determinant());
+    MESSAGE("scale correction: ", scale);
+    CHECK(std::fabs(scale - 1.0) < 0.04);
     std::vector<double> errors;
-    std::size_t on_box = 0;
     for (const Vector3d& p : points) {
-        errors.push_back(surface_distance(p));
-        on_box += p.y() > 0.1 ? 1u : 0u;
+        errors.push_back(surface_distance(align * p));
     }
     std::sort(errors.begin(), errors.end());
-    MESSAGE("median error, mm: ", errors[errors.size() / 2] * 1000.0,
+    MESSAGE("scene median error, mm: ", errors[errors.size() / 2] * 1000.0,
             ", p90: ", errors[errors.size() * 9 / 10] * 1000.0);
     CHECK(errors[errors.size() / 2] < 0.002);
     CHECK(errors[errors.size() * 9 / 10] < 0.008);
-    CHECK(on_box > 100);
+
+    // The returned mesh is the box alone: no floor around it, full height,
+    // finer than the scene.
+    const auto& m = mesh.value();
+    errors.clear();
+    Vector3d lo = Vector3d::Constant(1e9);
+    Vector3d hi = Vector3d::Constant(-1e9);
+    for (std::size_t i = 0; i < m.vertex_count(); ++i) {
+        const Vector3d p = align * m.vertices()[i].position.cast<double>();
+        errors.push_back(surface_distance(p));
+        lo = lo.cwiseMin(p);
+        hi = hi.cwiseMax(p);
+    }
+    std::sort(errors.begin(), errors.end());
+    MESSAGE("object median error, mm: ", errors[errors.size() / 2] * 1000.0,
+            ", p90: ", errors[errors.size() * 9 / 10] * 1000.0, ", voxel, mm: ",
+            stats.voxel_m * 1000.0);
+    CHECK(errors[errors.size() / 2] < 0.0015);
+    CHECK(errors[errors.size() * 9 / 10] < 0.005);
+    CHECK(lo.x() > -kBoxHalf.x() - 0.025);
+    CHECK(hi.x() < kBoxHalf.x() + 0.025);
+    CHECK(hi.z() < kBoxHalf.z() + 0.025);
+    CHECK(lo.y() < 0.015);
+    CHECK(std::fabs(hi.y() - 2.0 * kBoxHalf.y()) < 0.01);
+
+    // Switched off, the whole scene comes back.
+    PhotoReconstructConfig whole = small_config();
+    whole.isolate_object = false;
+    const auto all = camlidar::capture::reconstruct_photos(frames, whole, &stats);
+    REQUIRE(all.is_ok());
+    CHECK_FALSE(stats.object_isolated);
+    CHECK(all.value().vertex_count() == scene.vertex_count());
 }
 
 TEST_CASE("photo reconstruct: rejects unusable input") {

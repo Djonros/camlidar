@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
 
     // Two-screen shell: Scan (capture increment) and the status/license hub.
     private var screen by mutableStateOf("status")
+    private var viewerFromScan = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,10 +63,17 @@ class MainActivity : ComponentActivity() {
             "scan" -> ScanScreen(
                 lang = lang,
                 onBack = { screen = "status" },
+                onOpenViewer = {
+                    viewerFromScan = true
+                    screen = "viewer"
+                },
             )
             "viewer" -> MeshViewerScreen(
                 lang = lang,
-                onBack = { screen = "status" },
+                onBack = {
+                    screen = if (viewerFromScan) "scan" else "status"
+                    viewerFromScan = false
+                },
             )
             else -> CoreStatusScreen(
                 coreVersion = coreVersion,

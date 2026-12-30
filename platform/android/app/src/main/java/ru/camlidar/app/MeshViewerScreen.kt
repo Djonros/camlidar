@@ -81,6 +81,8 @@ fun MeshViewerScreen(
     var recenter by remember { mutableStateOf(false) }
     var scale by remember { mutableStateOf(1.0f) }
     var status by remember { mutableStateOf<String?>(null) }
+    // [source, photos used, voxel 0.1 mm], see CamlidarCapture.scanMeshSource.
+    var source by remember { mutableStateOf(CamlidarCapture.scanMeshSource()) }
 
     fun pushEdit() {
         CamlidarCapture.scanSetMeshEdit(
@@ -201,6 +203,16 @@ fun MeshViewerScreen(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
+        if (rawPoints > 0L) {
+            Text(
+                text = when (source?.getOrNull(0) ?: 0L) {
+                    1L -> L10n.sub(s.viewerFromPhotosScene, "${source?.getOrNull(1)}")
+                    2L, 3L -> L10n.sub(s.viewerFromPhotos, "${source?.getOrNull(1)}")
+                    else -> s.viewerFromDepth
+                },
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -252,6 +264,15 @@ fun MeshViewerScreen(
                     renderer.setCropArmed(editing && cropArmed)
                 }) {
                     Text(text = s.editMode)
+                }
+                val kind = source?.getOrNull(0) ?: 0L
+                if (kind >= 2L) {
+                    OutlinedButton(onClick = {
+                        CamlidarCapture.scanSetPhotoFloor(kind == 2L)
+                        source = CamlidarCapture.scanMeshSource()
+                    }) {
+                        Text(text = if (kind == 2L) s.viewerShowFloor else s.viewerHideFloor)
+                    }
                 }
             }
             if (editing) {

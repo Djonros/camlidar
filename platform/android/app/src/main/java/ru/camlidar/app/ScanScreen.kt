@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -51,6 +52,7 @@ import java.io.File
 fun ScanScreen(
     lang: L10n.Lang,
     onBack: () -> Unit,
+    onOpenViewer: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val s = L10n.strings(lang)
@@ -345,12 +347,15 @@ fun ScanScreen(
                     if (photoPercent >= 0) photoPercent = percent
                 }
             }
-            val used = CamlidarCapture.scanPhotoStats()?.getOrNull(0) ?: 0L
             scope.launch(Dispatchers.Main) {
                 photoPercent = -1
                 glView.keepScreenOn = false
+                if (rc == CamlidarJni.ERR_OK) {
+                    // The model itself is the "done" message.
+                    onOpenViewer()
+                    return@launch
+                }
                 status = when (rc) {
-                    CamlidarJni.ERR_OK -> L10n.sub(s.scanPhotoDone, "$used")
                     CamlidarJni.ERR_CANCELLED -> s.scanPhotoCancelled
                     PhotoMesher.ERR_NO_MATCH -> s.scanPhotoNoMatch
                     else -> L10n.sub(s.scanPhotoFailed, "$rc")
@@ -713,7 +718,11 @@ fun ScanScreen(
         if (photoPercent >= 0) {
             Text(
                 text = L10n.sub(s.scanPhotoRunning, "$photoPercent"),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            LinearProgressIndicator(
+                progress = { photoPercent / 100f },
+                modifier = Modifier.fillMaxWidth(),
             )
             OutlinedButton(onClick = { CamlidarCapture.scanPhotoCancel() }) {
                 Text(text = s.scanCancel)
