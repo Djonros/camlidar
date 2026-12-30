@@ -143,6 +143,7 @@ std::uint64_t g_mesh_edit_version = 1;
 // drag rebuilds once per change, not once per GL frame.
 std::vector<float> g_edited_packed;
 std::vector<std::uint32_t> g_edited_indices;
+std::vector<std::uint8_t> g_edited_colors;  // rgb per vertex or empty
 camlidar::capture::MeshEditStats g_edited_stats{};
 std::uint64_t g_edited_key = 0;
 bool g_edited_valid = false;
@@ -153,6 +154,7 @@ void reset_mesh_edit_locked() {
     g_edited_valid = false;
     g_edited_packed.clear();
     g_edited_indices.clear();
+    g_edited_colors.clear();
 }
 
 // Mesh built from the keyframe photos (scanPhotoRun). While present it is
@@ -232,6 +234,10 @@ camlidar::Error refresh_edited_cache_locked() {
         g_edited_packed[i * 6 + 3] = n.x();
         g_edited_packed[i * 6 + 4] = n.y();
         g_edited_packed[i * 6 + 5] = n.z();
+    }
+    g_edited_colors.clear();
+    if (mesh.has_colors()) {
+        g_edited_colors.assign(mesh.colors(), mesh.colors() + count * 3);
     }
     const std::size_t tris = mesh.triangle_count() * 3;
     if (tris > 0) {
@@ -882,6 +888,22 @@ Java_ru_camlidar_app_CamlidarCapture_scanMeshEditedVertices(JNIEnv* env,
     return out;
 }
 
+// Vertex colours of the EDITED mesh, r g b bytes; empty when uncoloured.
+JNIEXPORT jbyteArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshEditedColors(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr || refresh_edited_cache_locked().code != camlidar::CoreError::None) {
+        return nullptr;
+    }
+    const jsize size = static_cast<jsize>(g_edited_colors.size());
+    jbyteArray out = env->NewByteArray(size);
+    if (out != nullptr && size > 0) {
+        env->SetByteArrayRegion(out, 0, size,
+                                reinterpret_cast<const jbyte*>(g_edited_colors.data()));
+    }
+    return out;
+}
+
 // Flat triangle indices (3 per face) of the EDITED mesh.
 JNIEXPORT jintArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanMeshEditedIndices(JNIEnv* env,
@@ -952,6 +974,13 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
             error = result.error();
         }
     } else if (format == 2) {
+        // STL has no units and slicers read millimeters with Z up.
+        for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+            camlidar::geometry::MeshVertex& v = mesh.vertices_mut()[i];
+            v.position = 1000.0f * Eigen::Vector3f(v.position.x(), -v.position.z(),
+                                                   v.position.y());
+            v.normal = Eigen::Vector3f(v.normal.x(), -v.normal.z(), v.normal.y());
+        }
         camlidar::export_::StlWriter writer(camlidar::export_::StlFormat::Binary);
         auto result = writer.write(mesh, path.data(), options);
         if (!result) {
@@ -1429,7 +1458,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoBegin(JNIEnv* /*env*/, jobject /*t
 }
 
 // Stages keyframe [index]: keeps its pose and intrinsics, returns the JPEG
-// for the platform decoder. scanPhotoSetGray must follow.
+// for the platform decoder. scanPhotoSetArgb must follow.
 JNIEXPORT jbyteArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanPhotoLoad(JNIEnv* env, jobject /*thiz*/, jint index) {
     camlidar::capture::KeyframeRecord record;
@@ -1462,14 +1491,14 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoLoad(JNIEnv* env, jobject /*thiz*/
     return out;
 }
 
-// Grayscale pixels of the last staged keyframe, possibly downscaled: the
+// ARGB pixels of the last staged keyframe, possibly downscaled: the
 // intrinsics are scaled to the given size.
 JNIEXPORT jint JNICALL
-Java_ru_camlidar_app_CamlidarCapture_scanPhotoSetGray(JNIEnv* env, jobject /*thiz*/,
-                                                      jbyteArray gray, jint width,
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoSetArgb(JNIEnv* env, jobject /*thiz*/,
+                                                      jintArray argb, jint width,
                                                       jint height) {
-    if (g_photo_frames.empty() || gray == nullptr || width <= 0 || height <= 0 ||
-        static_cast<jlong>(env->GetArrayLength(gray)) <
+    if (g_photo_frames.empty() || argb == nullptr || width <= 0 || height <= 0 ||
+        static_cast<jlong>(env->GetArrayLength(argb)) <
             static_cast<jlong>(width) * height) {
         return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 10});
     }
@@ -1480,11 +1509,12 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoSetGray(JNIEnv* env, jobject /*thi
     frame.cx *= sx;
     frame.fy *= sy;
     frame.cy *= sy;
-    frame.width = static_cast<std::uint32_t>(width);
-    frame.height = static_cast<std::uint32_t>(height);
-    frame.gray.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-    env->GetByteArrayRegion(gray, 0, static_cast<jsize>(frame.gray.size()),
-                            reinterpret_cast<jbyte*>(frame.gray.data()));
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) *
+                                      static_cast<std::size_t>(height));
+    env->GetIntArrayRegion(argb, 0, static_cast<jsize>(pixels.size()),
+                           reinterpret_cast<jint*>(pixels.data()));
+    frame.set_argb(pixels.data(), static_cast<std::uint32_t>(width),
+                   static_cast<std::uint32_t>(height));
     return ok();
 }
 
@@ -1565,21 +1595,23 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoStats(JNIEnv* env, jobject /*thiz*
     return out;
 }
 
-// What the viewer shows: [source, photos used, voxel size in 0.1 mm].
+// What the viewer shows: [source, photos used, voxel size in 0.1 mm, percent
+// of the object surface completed without photos].
 // Source: 0 = depth scan, 1 = photos, whole scene (no separate object),
 // 2 = photos, object only, 3 = photos, object with the floor shown again.
 JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanMeshSource(JNIEnv* env, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
-    jlong info[3] = {0, 0, 0};
+    jlong info[4] = {0, 0, 0, 0};
     if (g_photo_mesh.has_value()) {
         info[0] = !g_photo_scene.has_value() ? 1 : (g_photo_with_floor ? 3 : 2);
         info[1] = static_cast<jlong>(g_photo_stats.frames_used);
         info[2] = static_cast<jlong>(std::lround(g_photo_stats.voxel_m * 10000.0));
+        info[3] = static_cast<jlong>(std::lround(g_photo_stats.completed_share * 100.0));
     }
-    jlongArray out = env->NewLongArray(3);
+    jlongArray out = env->NewLongArray(4);
     if (out != nullptr) {
-        env->SetLongArrayRegion(out, 0, 3, info);
+        env->SetLongArrayRegion(out, 0, 4, info);
     }
     return out;
 }

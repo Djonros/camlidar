@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -124,9 +125,7 @@ std::vector<PhotoFrame> render(int count, bool textured) {
         Eigen::Matrix3d r;  // world -> camera
         r << x.transpose(), y.transpose(), z.transpose();
         PhotoFrame f;
-        f.width = kW;
-        f.height = kH;
-        f.gray.resize(static_cast<std::size_t>(kW) * kH);
+        std::vector<std::uint32_t> argb(static_cast<std::size_t>(kW) * kH);
         for (int v = 0; v < kH; ++v) {
             for (int u = 0; u < kW; ++u) {
                 const Vector3d d = r.transpose() * Vector3d((u + 0.5 - kW / 2) / kFocal,
@@ -134,10 +133,15 @@ std::vector<PhotoFrame> render(int count, bool textured) {
                 const double t = trace(eye, d);
                 const double g =
                     textured && t < 5.0 ? 20.0 + 215.0 * texture(eye + d * t) : 90.0;
-                f.gray[static_cast<std::size_t>(v) * kW + static_cast<std::size_t>(u)] =
-                    static_cast<std::uint8_t>(std::clamp(g, 0.0, 255.0));
+                // The box is orange, the floor grey.
+                const bool box = t < 5.0 && (eye + d * t).y() > 1e-6;
+                const auto level = static_cast<std::uint32_t>(std::clamp(g, 0.0, 255.0));
+                argb[static_cast<std::size_t>(v) * kW + static_cast<std::size_t>(u)] =
+                    0xFF000000u | (level << 16) | ((box ? level / 2 : level) << 8) |
+                    (box ? level / 8 : level);
             }
         }
+        f.set_argb(argb.data(), kW, kH);
         // Slowly drifting pose error, as tracking produces.
         const Vector3d shift(0.010 * std::sin(2.0 * a), 0.008 * std::cos(3.0 * a),
                              0.010 * std::sin(a + 1.0));
@@ -216,9 +220,13 @@ TEST_CASE("photo reconstruct: recovers focal, poses and shape from bad priors") 
     errors.clear();
     Vector3d lo = Vector3d::Constant(1e9);
     Vector3d hi = Vector3d::Constant(-1e9);
+    double top = 0.0;
     for (std::size_t i = 0; i < m.vertex_count(); ++i) {
         const Vector3d p = align * m.vertices()[i].position.cast<double>();
-        errors.push_back(surface_distance(p));
+        if (p.z() > 0.0 && p.y() > 0.02) {  // the side the cameras saw
+            errors.push_back(surface_distance(p));
+            top = std::max(top, p.y());
+        }
         lo = lo.cwiseMin(p);
         hi = hi.cwiseMax(p);
     }
@@ -232,7 +240,38 @@ TEST_CASE("photo reconstruct: recovers focal, poses and shape from bad priors") 
     CHECK(hi.x() < kBoxHalf.x() + 0.025);
     CHECK(hi.z() < kBoxHalf.z() + 0.025);
     CHECK(lo.y() < 0.015);
-    CHECK(std::fabs(hi.y() - 2.0 * kBoxHalf.y()) < 0.01);
+    CHECK(std::fabs(top - 2.0 * kBoxHalf.y()) < 0.01);
+
+    // Closed: every edge joins exactly two triangles, in opposite directions.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
+    for (std::size_t k = 0; k < 3 * m.triangle_count(); ++k) {
+        edges.emplace_back(m.indices()[k], m.indices()[k % 3 == 2 ? k - 2 : k + 1]);
+    }
+    std::sort(edges.begin(), edges.end());
+    CHECK(std::adjacent_find(edges.begin(), edges.end()) == edges.end());
+    std::size_t open_edges = 0;
+    for (const auto& [a, b] : edges) {
+        open_edges +=
+            std::binary_search(edges.begin(), edges.end(), std::make_pair(b, a)) ? 0u : 1u;
+    }
+    CHECK(open_edges == 0);
+    CHECK(stats.completed_share > 0.05);  // the back was never photographed
+    CHECK(stats.completed_share < 0.7);
+
+    // Colours: where the cameras saw the box, it is orange.
+    REQUIRE(m.has_colors());
+    std::size_t seen = 0;
+    std::size_t orange = 0;
+    for (std::size_t i = 0; i < m.vertex_count(); ++i) {
+        const Vector3d p = align * m.vertices()[i].position.cast<double>();
+        if (p.z() > 0.0 && p.y() > 0.02) {
+            ++seen;
+            orange += m.colors()[3 * i] > m.colors()[3 * i + 2] + 25 ? 1u : 0u;
+        }
+    }
+    MESSAGE("orange share: ", static_cast<double>(orange) / static_cast<double>(seen),
+            ", completed: ", stats.completed_share);
+    CHECK(orange * 100 > seen * 95);
 
     // Switched off, the whole scene comes back.
     PhotoReconstructConfig whole = small_config();

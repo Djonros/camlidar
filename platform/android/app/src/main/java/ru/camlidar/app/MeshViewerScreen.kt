@@ -11,6 +11,7 @@ import android.view.ScaleGestureDetector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -81,7 +83,9 @@ fun MeshViewerScreen(
     var recenter by remember { mutableStateOf(false) }
     var scale by remember { mutableStateOf(1.0f) }
     var status by remember { mutableStateOf<String?>(null) }
-    // [source, photos used, voxel 0.1 mm], see CamlidarCapture.scanMeshSource.
+    var hasColor by remember { mutableStateOf(false) }
+    var showColor by remember { mutableStateOf(true) }
+    // See CamlidarCapture.scanMeshSource.
     var source by remember { mutableStateOf(CamlidarCapture.scanMeshSource()) }
 
     fun pushEdit() {
@@ -111,6 +115,7 @@ fun MeshViewerScreen(
                 cropArmed = false
                 pushEdit()
             },
+            onHasColor = { hasColor = it },
         )
     }
     val glView = remember {
@@ -212,6 +217,13 @@ fun MeshViewerScreen(
                 },
                 style = MaterialTheme.typography.titleSmall,
             )
+            val completed = source?.getOrNull(3) ?: 0L
+            if (source?.getOrNull(0) == 2L && completed >= 5L) {
+                Text(
+                    text = L10n.sub(s.viewerCompleted, "$completed"),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -247,9 +259,19 @@ fun MeshViewerScreen(
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (hasColor) {
+                    OutlinedButton(onClick = {
+                        showColor = !showColor
+                        renderer.setColorMode(showColor)
+                    }) {
+                        Text(text = if (showColor) s.viewerPlain else s.viewerColor)
+                    }
+                }
                 Button(onClick = {
                     showPoints = !showPoints
                     renderer.setPointMode(showPoints)
@@ -376,6 +398,7 @@ fun MeshViewerScreen(
 private class MeshViewerRenderer(
     private val onStats: (rawPoints: Long, points: Long, triangles: Long, cropped: Long) -> Unit,
     private val onCropPicked: (center: FloatArray) -> Unit,
+    private val onHasColor: (Boolean) -> Unit,
 ) : GLSurfaceView.Renderer {
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -391,6 +414,8 @@ private class MeshViewerRenderer(
     private var lastKey: Long = -1
     private var vertexBuffer: FloatBuffer? = null
     private var indexBuffer: IntBuffer? = null
+    private var colorBuffer: ByteBuffer? = null
+    @Volatile private var colorMode = true
     private var indexCount = 0
     // Vertex count actually held by the buffers: the points fallback draws
     // exactly this many vertices, not the whole buffer capacity (a reused
@@ -400,6 +425,8 @@ private class MeshViewerRenderer(
     private var program = 0
     private var positionHandle = 0
     private var normalHandle = 0
+    private var colorHandle = 0
+    private var useColorHandle = 0
     private var mvpHandle = 0
     private val mvpMatrix = FloatArray(16)
     private val invMvp = FloatArray(16)
@@ -464,6 +491,10 @@ private class MeshViewerRenderer(
         pointMode = enabled
     }
 
+    fun setColorMode(enabled: Boolean) {
+        colorMode = enabled
+    }
+
     fun setCropArmed(enabled: Boolean) {
         cropArmed = enabled
     }
@@ -474,6 +505,8 @@ private class MeshViewerRenderer(
         positionHandle = GLES20.glGetAttribLocation(program, "a_position")
         normalHandle = GLES20.glGetAttribLocation(program, "a_normal")
         mvpHandle = GLES20.glGetUniformLocation(program, "u_mvp")
+        colorHandle = GLES20.glGetAttribLocation(program, "a_color")
+        useColorHandle = GLES20.glGetUniformLocation(program, "u_use_color")
         lastKey = -1
     }
 
@@ -532,12 +565,22 @@ private class MeshViewerRenderer(
         GLES20.glEnableVertexAttribArray(normalHandle)
         vb.position(0)
         GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        val cb = colorBuffer
+        val colored = colorMode && cb != null
+        GLES20.glUniform1f(useColorHandle, if (colored) 1f else 0f)
+        if (colored) {
+            GLES20.glVertexAttribPointer(colorHandle, 3, GLES20.GL_UNSIGNED_BYTE, true, 0, cb)
+            GLES20.glEnableVertexAttribArray(colorHandle)
+        }
 
         val ib = indexBuffer
         if (ib != null && indexCount > 0 && !pointMode) {
             GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, ib)
         } else {
             GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vertCount)
+        }
+        if (colored) {
+            GLES20.glDisableVertexAttribArray(colorHandle)
         }
         GLES20.glDisableVertexAttribArray(normalHandle)
         GLES20.glDisableVertexAttribArray(positionHandle)
@@ -557,6 +600,7 @@ private class MeshViewerRenderer(
         if (verts.isEmpty()) {
             vertexBuffer = null
             indexBuffer = null
+            colorBuffer = null
             indexCount = 0
             vertCount = 0
             return
@@ -570,6 +614,17 @@ private class MeshViewerRenderer(
         vertexBuffer!!.put(verts)
         vertexBuffer!!.position(0)
         vertCount = verts.size / 6
+        val colors = CamlidarCapture.scanMeshEditedColors()
+        colorBuffer = if (colors != null && colors.size == vertCount * 3) {
+            ByteBuffer.allocateDirect(colors.size).order(ByteOrder.nativeOrder()).apply {
+                put(colors)
+                position(0)
+            }
+        } else {
+            null
+        }
+        val colored = colorBuffer != null
+        mainHandler.post { onHasColor(colored) }
 
         // GLES30 glDrawElements takes u32 indices: no vertex-count cap -
         // the viewer draws the full mesh even past 65k vertices.
@@ -704,20 +759,28 @@ private class MeshViewerRenderer(
         val vertex = """
             attribute vec3 a_position;
             attribute vec3 a_normal;
+            attribute vec3 a_color;
             uniform mat4 u_mvp;
             varying vec3 v_normal;
+            varying vec3 v_color;
             void main() {
                 gl_Position = u_mvp * vec4(a_position, 1.0);
+                v_color = a_color;
                 v_normal = a_normal;
             }
         """.trimIndent()
         val fragment = """
             precision mediump float;
+            uniform float u_use_color;
             varying vec3 v_normal;
+            varying vec3 v_color;
             void main() {
                 vec3 n = normalize(v_normal);
                 float shade = 0.45 + 0.55 * abs(n.z);
-                gl_FragColor = vec4(0.35 * shade, 0.75 * shade, 0.95 * shade, 1.0);
+                // Photos already carry the light: shade colours only slightly.
+                vec3 photo = v_color * (0.85 + 0.15 * abs(n.z));
+                vec3 plain = vec3(0.35, 0.75, 0.95) * shade;
+                gl_FragColor = vec4(mix(plain, photo, u_use_color), 1.0);
             }
         """.trimIndent()
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex)

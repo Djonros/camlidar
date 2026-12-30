@@ -95,6 +95,27 @@ TEST_CASE("mesh edit sphere crop keeps inside triangles and orphans drop") {
     }
 }
 
+TEST_CASE("mesh edit crop keeps colours with their vertices") {
+    Mesh mesh = two_quad_mesh();
+    std::vector<std::uint8_t> rgb;
+    for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+        rgb.insert(rgb.end(), 3, static_cast<std::uint8_t>(10 * i));
+    }
+    mesh.set_colors(rgb);
+    MeshEditConfig config;
+    config.crop_enabled = true;
+    config.crop_center[0] = -1.0;
+    config.crop_radius = 1.5;
+    REQUIRE(MeshEdit::apply(config, mesh).is_ok());
+    // Survivors are the old vertices 1, 2, 5, 6 (see above).
+    REQUIRE(mesh.has_colors());
+    REQUIRE(mesh.vertex_count() == 4);
+    const int expected[4] = {10, 20, 50, 60};
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(static_cast<int>(mesh.colors()[3 * i + 2]) == expected[i]);
+    }
+}
+
 TEST_CASE("mesh edit crop keeps boundary vertices exactly on the sphere") {
     Mesh mesh;
     // A single triangle: one vertex at radius exactly R, two at the center.

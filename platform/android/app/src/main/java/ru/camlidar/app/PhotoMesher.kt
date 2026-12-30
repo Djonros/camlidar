@@ -89,15 +89,6 @@ object PhotoMesher {
             bitmap.recycle()
         }
         decoded.recycle()
-        CamlidarCapture.scanPhotoSetGray(toGray(argb), w, h)
-    }
-
-    /** Rec. 601 luma of packed ARGB pixels. */
-    fun toGray(argb: IntArray): ByteArray = ByteArray(argb.size) { i ->
-        val p = argb[i]
-        val r = (p shr 16) and 0xFF
-        val g = (p shr 8) and 0xFF
-        val b = p and 0xFF
-        ((77 * r + 150 * g + 29 * b + 128) shr 8).toByte()
+        CamlidarCapture.scanPhotoSetArgb(argb, w, h)
     }
 }

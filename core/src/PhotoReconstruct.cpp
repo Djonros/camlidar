@@ -1033,12 +1033,13 @@ struct FusionJob {
     const geometry::Mesh* fallback = nullptr;  // see fill_from_scene
 };
 
-// Depth maps for evenly spread reference views, cross-checked and fused.
-// `maps` carry the poses, principal points and depth ranges.
-Result<geometry::Mesh, Error> sweep_and_fuse(const Camera& cam, const Sweep& sweep,
-                                             std::vector<DepthView>& maps, const FusionJob& job,
-                                             std::uint32_t threads,
-                                             PhotoReconstructControl* control) {
+// Depth maps for evenly spread reference views, cross-checked and fused into
+// `volume`. `maps` carry the poses, principal points and depth ranges; the
+// ones that got a depth map keep it in `filtered`.
+Result<void, Error> sweep_and_fuse(const Camera& cam, const Sweep& sweep,
+                                   std::vector<DepthView>& maps, const FusionJob& job,
+                                   std::uint32_t threads, PhotoReconstructControl* control,
+                                   TsdfVolume& volume) {
     const auto cancelled = [&] { return control != nullptr && control->cancel.load(); };
     const auto progress = [&](double share) {
         if (control != nullptr) {
@@ -1108,7 +1109,6 @@ Result<geometry::Mesh, Error> sweep_and_fuse(const Camera& cam, const Sweep& swe
         }
     });
 
-    TsdfVolume volume(TsdfConfig{job.voxel, job.truncation});
     VolumeClip clip;
     clip.enabled = true;
     clip.radius = job.radius;
@@ -1136,7 +1136,7 @@ Result<geometry::Mesh, Error> sweep_and_fuse(const Camera& cam, const Sweep& swe
     if (volume.block_count() == 0) {
         return make_unexpected(Error{CoreError::Unsupported, -2});
     }
-    return SurfaceExtractor::extract(volume, SurfaceExtractorConfig{2});
+    return {};
 }
 
 // ---- 6. floor and object ----------------------------------------------------
@@ -1348,32 +1348,340 @@ bool find_object(const geometry::Mesh& mesh, const FloorPlane& floor, const Vect
     return (box.hi - box.lo).norm() < 1.1 * distance;
 }
 
-// Drops the floor and stray pieces. Vertices of triangles crossing the cut
-// height move up onto it, which leaves a flat rim.
-geometry::Mesh cut_object(const geometry::Mesh& mesh, const FloorPlane& floor,
-                          const ObjectBox& box, double cut) {
-    const std::size_t count = mesh.triangle_count();
-    const std::uint32_t* idx = mesh.indices();
-    std::vector<char> keep(count, 0);
-    for (std::size_t t = 0; t < count; ++t) {
-        bool above = false;
-        bool inside = true;
-        for (std::size_t k = 0; k < 3; ++k) {
-            const Vector3d p = vertex_at(mesh, idx[3 * t + k]);
-            const double h = floor.height(p);
-            above = above || h > cut;
-            inside = inside && h > -cut && (p.array() >= box.lo.array()).all() &&
-                     (p.array() <= box.hi.array()).all();
-        }
-        keep[t] = above && inside ? 1 : 0;
+// ---- 7. closing the object --------------------------------------------------
+
+// Occupancy on a regular grid: +1 inside, -1 free space. Every cell pulls
+// towards `target / weight` with `weight`; cells without evidence follow
+// their neighbours, which spans gaps like a soap film.
+struct OccupancyGrid {
+    int nx = 0;
+    int ny = 0;
+    int nz = 0;
+    Plane value;
+    Plane target;  // weighted sum
+    Plane weight;
+
+    OccupancyGrid(int x, int y, int z)
+        : nx(x), ny(y), nz(z), value(sz(x) * sz(y) * sz(z), 0.0f), target(value), weight(value) {}
+
+    [[nodiscard]] std::size_t at(int x, int y, int z) const {
+        return (sz(z) * sz(ny) + sz(y)) * sz(nx) + sz(x);
     }
+};
+
+// Red-black over-relaxation. The outermost layer stays free space.
+void relax(OccupancyGrid& g, float smoothness, int iterations, std::uint32_t threads) {
+    constexpr float kOver = 1.6f;
+    const std::size_t dy = sz(g.nx);
+    const std::size_t dz = dy * sz(g.ny);
+    for (int pass = 0; pass < 2 * iterations; ++pass) {
+        parallel_for(sz(g.nz - 2), threads, [&](std::size_t slice) {
+            const int z = static_cast<int>(slice) + 1;
+            for (int y = 1; y < g.ny - 1; ++y) {
+                for (int x = 1 + ((y + z + pass) & 1); x < g.nx - 1; x += 2) {
+                    const std::size_t i = g.at(x, y, z);
+                    const float around = g.value[i - 1] + g.value[i + 1] + g.value[i - dy] +
+                                         g.value[i + dy] + g.value[i - dz] + g.value[i + dz];
+                    const float next = (g.target[i] + smoothness * around) /
+                                       (g.weight[i] + 6.0f * smoothness);
+                    g.value[i] += kOver * (next - g.value[i]);
+                }
+            }
+        });
+    }
+}
+
+// Coarse to fine, so that wide gaps converge in a few sweeps.
+void solve_occupancy(OccupancyGrid& g, float smoothness, int levels, std::uint32_t threads) {
+    if (levels > 0 && std::min({g.nx, g.ny, g.nz}) >= 16) {
+        OccupancyGrid half((g.nx + 1) / 2, (g.ny + 1) / 2, (g.nz + 1) / 2);
+        for (int z = 0; z < g.nz; ++z) {
+            for (int y = 0; y < g.ny; ++y) {
+                for (int x = 0; x < g.nx; ++x) {
+                    const std::size_t i = g.at(x, y, z);
+                    const std::size_t h = half.at(x / 2, y / 2, z / 2);
+                    half.target[h] += g.target[i];
+                    half.weight[h] += g.weight[i];
+                }
+            }
+        }
+        solve_occupancy(half, 2.0f * smoothness, levels - 1, threads);
+        for (int z = 0; z < g.nz; ++z) {
+            for (int y = 0; y < g.ny; ++y) {
+                for (int x = 0; x < g.nx; ++x) {
+                    g.value[g.at(x, y, z)] = half.value[half.at(x / 2, y / 2, z / 2)];
+                }
+            }
+        }
+    }
+    for (int z = 0; z < g.nz; ++z) {
+        for (int y = 0; y < g.ny; ++y) {
+            for (int x = 0; x < g.nx; ++x) {
+                if (x == 0 || y == 0 || z == 0 || x == g.nx - 1 || y == g.ny - 1 ||
+                    z == g.nz - 1) {
+                    g.value[g.at(x, y, z)] = -1.0f;
+                }
+            }
+        }
+    }
+    relax(g, smoothness, levels > 0 ? 25 : 80, threads);
+}
+
+struct VoxelSample {
+    float sdf = 0.0f;
+    std::uint16_t obs = 0;
+};
+
+VoxelSample read_voxel(const TsdfVolume& volume, int gx, int gy, int gz) {
+    const std::uint64_t key = TsdfVolume::pack_block_key(gx >> 4, gy >> 4, gz >> 4);
+    const std::uint16_t* obs = volume.block_obs(key);
+    if (obs == nullptr) {
+        return {};
+    }
+    const std::size_t i = (sz(gz & 15) << 8) | (sz(gy & 15) << 4) | sz(gx & 15);
+    return {obs[i] != 0 ? volume.block_sdf(key)[i] : 0.0f, obs[i]};
+}
+
+// Watertight surface around everything inside the box and above the cut
+// plane. Measured voxels keep their distance values, so the visible surface
+// does not move; the rest is decided by what the photos saw: space some view
+// looked through is free, space hidden in every view is solid.
+Result<geometry::Mesh, Error> close_object(const TsdfVolume& volume,
+                                           const std::vector<DepthView>& maps,
+                                           const Sweep& sweep, const FloorPlane& floor,
+                                           const ObjectBox& box, double cut,
+                                           std::uint32_t threads) {
+    const double voxel = volume.voxel_size();
+    const double mu = volume.truncation_distance();
+    const auto cell = [&](double v) { return static_cast<int>(std::floor(v / voxel)); };
+    const int ox = cell(box.lo.x()) - 2;
+    const int oy = cell(box.lo.y()) - 2;
+    const int oz = cell(box.lo.z()) - 2;
+    OccupancyGrid grid(cell(box.hi.x()) + 3 - ox, cell(box.hi.y()) + 3 - oy,
+                       cell(box.hi.z()) + 3 - oz);
+    const auto center_of = [&](int x, int y, int z) {
+        return Vector3d((ox + x + 0.5) * voxel, (oy + y + 0.5) * voxel, (oz + z + 0.5) * voxel);
+    };
+    std::vector<const DepthView*> seen;
+    for (const DepthView& m : maps) {
+        if (!m.filtered.empty()) {
+            seen.push_back(&m);
+        }
+    }
+    parallel_for(sz(grid.nz), threads, [&](std::size_t slice) {
+        const int z = static_cast<int>(slice);
+        for (int y = 0; y < grid.ny; ++y) {
+            for (int x = 0; x < grid.nx; ++x) {
+                const std::size_t i = grid.at(x, y, z);
+                const VoxelSample s = read_voxel(volume, ox + x, oy + y, oz + z);
+                if (s.obs >= 2) {
+                    const float w = 2.0f * static_cast<float>(std::min<int>(s.obs, 8));
+                    grid.weight[i] = w;
+                    grid.target[i] = w * s.sdf / static_cast<float>(mu);
+                    continue;
+                }
+                const Vector3d p = center_of(x, y, z);
+                if (floor.height(p) < cut) {
+                    continue;  // decided by the cut below
+                }
+                int open = 0;
+                int hidden = 0;
+                Vector3d sides = Vector3d::Zero();
+                for (const DepthView* m : seen) {
+                    const Vector3d c = m->view->r * p + m->view->t;
+                    if (c.z() <= 0.0) {
+                        continue;
+                    }
+                    const double u = c.x() / c.z() * sweep.fx + m->cx;
+                    const double v = c.y() / c.z() * sweep.fy + m->cy;
+                    if (!(u > -0.5) || !(v > -0.5) || !(u < sweep.w - 0.5) ||
+                        !(v < sweep.h - 0.5)) {
+                        continue;
+                    }
+                    const float d =
+                        m->filtered[sz(static_cast<int>(std::lround(v)) * sweep.w +
+                                       static_cast<int>(std::lround(u)))];
+                    if (!std::isfinite(d)) {
+                        continue;
+                    }
+                    const double behind = c.z() - static_cast<double>(d);
+                    open += behind < -mu ? 1 : 0;
+                    if (behind > mu) {
+                        ++hidden;
+                        // Compass direction only: every view looks down.
+                        Vector3d to = m->view->center() - p;
+                        to -= floor.normal * floor.normal.dot(to);
+                        sides += to / std::max(to.norm(), 1e-9);
+                    }
+                }
+                if (open >= 2) {
+                    grid.weight[i] = static_cast<float>(std::min(open, 8));
+                    grid.target[i] = -grid.weight[i];
+                } else if (hidden >= 2) {
+                    // Weak: one missing view must not turn a gap solid. A shadow
+                    // seen from one side only says nothing about what is in it.
+                    const bool around = sides.norm() < 0.92 * hidden;
+                    grid.weight[i] = 0.01f * static_cast<float>(std::min(hidden, 10));
+                    grid.target[i] = around ? grid.weight[i] : -grid.weight[i];
+                }
+            }
+        }
+    });
+    solve_occupancy(grid, 1.0f, 4, threads);
+
+    // Flat underside: the intersection with the half-space above the cut.
+    parallel_for(sz(grid.nz), threads, [&](std::size_t slice) {
+        const int z = static_cast<int>(slice);
+        for (int y = 0; y < grid.ny; ++y) {
+            for (int x = 0; x < grid.nx; ++x) {
+                const float above =
+                    static_cast<float>((floor.height(center_of(x, y, z)) - cut) / mu);
+                float& v = grid.value[grid.at(x, y, z)];
+                v = std::min(v, above);
+                if (v == 0.0f) {
+                    v = -1e-6f;  // keep the surface off the lattice points
+                }
+            }
+        }
+    });
+
+    // Hand the cells the surface passes through to the extractor.
+    TsdfVolume shell(
+        TsdfConfig{static_cast<float>(voxel), static_cast<float>(mu)});
+    std::vector<char> done(grid.value.size(), 0);
+    for (int z = 0; z + 1 < grid.nz; ++z) {
+        for (int y = 0; y + 1 < grid.ny; ++y) {
+            for (int x = 0; x + 1 < grid.nx; ++x) {
+                int solid = 0;
+                for (int c = 0; c < 8; ++c) {
+                    solid += grid.value[grid.at(x + (c & 1), y + ((c >> 1) & 1),
+                                                z + ((c >> 2) & 1))] > 0.0f
+                                 ? 1
+                                 : 0;
+                }
+                if (solid == 0 || solid == 8) {
+                    continue;
+                }
+                for (int c = 0; c < 8; ++c) {
+                    const int px = x + (c & 1);
+                    const int py = y + ((c >> 1) & 1);
+                    const int pz = z + ((c >> 2) & 1);
+                    const std::size_t i = grid.at(px, py, pz);
+                    if (done[i] == 0) {
+                        done[i] = 1;
+                        auto set = shell.set_voxel(ox + px, oy + py, oz + pz,
+                                                   grid.value[i] * static_cast<float>(mu), 1);
+                        if (!set) {
+                            return make_unexpected(set.error());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (shell.block_count() == 0) {
+        return make_unexpected(Error{CoreError::Unsupported, -5});
+    }
+    return SurfaceExtractor::extract(shell, SurfaceExtractorConfig{1});
+}
+
+// The extractor orients every triangle on its own and can get slivers wrong.
+// Makes neighbours agree, the larger area decides per component.
+std::vector<std::uint32_t> consistent_winding(const geometry::Mesh& mesh) {
+    const std::size_t count = mesh.triangle_count();
+    std::vector<std::uint32_t> idx(mesh.indices(), mesh.indices() + 3 * count);
+    struct Edge {
+        std::uint64_t key;
+        std::uint32_t triangle;
+        bool forward;
+    };
+    std::vector<Edge> edges;
+    edges.reserve(3 * count);
+    for (std::size_t t = 0; t < count; ++t) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t a = idx[3 * t + k];
+            const std::uint32_t b = idx[3 * t + (k + 1) % 3];
+            edges.push_back({(static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b),
+                             static_cast<std::uint32_t>(t), a < b});
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
+        return a.key != b.key ? a.key < b.key : a.triangle < b.triangle;
+    });
+    struct Link {
+        std::uint32_t triangle;
+        bool flipped;
+    };
+    std::vector<std::vector<Link>> links(count);
+    for (std::size_t i = 0; i + 1 < edges.size(); ++i) {
+        const bool pair = edges[i].key == edges[i + 1].key &&
+                          (i == 0 || edges[i - 1].key != edges[i].key) &&
+                          (i + 2 >= edges.size() || edges[i + 2].key != edges[i].key);
+        if (pair) {
+            const bool flipped = edges[i].forward == edges[i + 1].forward;
+            links[edges[i].triangle].push_back({edges[i + 1].triangle, flipped});
+            links[edges[i + 1].triangle].push_back({edges[i].triangle, flipped});
+        }
+    }
+    std::vector<signed char> side(count, 0);
+    std::vector<std::uint32_t> group;
+    for (std::size_t seed = 0; seed < count; ++seed) {
+        if (side[seed] != 0) {
+            continue;
+        }
+        group.assign(1, static_cast<std::uint32_t>(seed));
+        side[seed] = 1;
+        double balance = 0.0;
+        for (std::size_t q = 0; q < group.size(); ++q) {
+            const std::size_t t = group[q];
+            const Vector3d a = vertex_at(mesh, idx[3 * t]);
+            balance += side[t] * (vertex_at(mesh, idx[3 * t + 1]) - a)
+                                     .cross(vertex_at(mesh, idx[3 * t + 2]) - a)
+                                     .norm();
+            for (const Link& l : links[t]) {
+                if (side[l.triangle] == 0) {
+                    side[l.triangle] =
+                        static_cast<signed char>(l.flipped ? -side[t] : side[t]);
+                    group.push_back(l.triangle);
+                }
+            }
+        }
+        if (balance < 0.0) {
+            for (const std::uint32_t t : group) {
+                side[t] = static_cast<signed char>(-side[t]);
+            }
+        }
+    }
+    for (std::size_t t = 0; t < count; ++t) {
+        if (side[t] < 0) {
+            std::swap(idx[3 * t + 1], idx[3 * t + 2]);
+        }
+    }
+    return idx;
+}
+
+// Drops specks and closed cavities (components wound inside out).
+geometry::Mesh main_pieces(const geometry::Mesh& mesh) {
+    const std::size_t count = mesh.triangle_count();
+    const std::vector<std::uint32_t> idx = consistent_winding(mesh);
     std::vector<double> areas;
-    const std::vector<int> labels = label_triangles(mesh, keep, areas);
+    const std::vector<int> labels =
+        label_triangles(mesh, std::vector<char>(count, 1), areas);
+    std::vector<double> volumes(areas.size(), 0.0);
+    const Vector3d origin =
+        mesh.vertex_count() != 0 ? vertex_at(mesh, 0) : Vector3d(Vector3d::Zero());
+    for (std::size_t t = 0; t < count; ++t) {
+        const Vector3d a = vertex_at(mesh, idx[3 * t]) - origin;
+        const Vector3d b = vertex_at(mesh, idx[3 * t + 1]) - origin;
+        const Vector3d c = vertex_at(mesh, idx[3 * t + 2]) - origin;
+        volumes[sz(labels[t])] += a.dot(b.cross(c)) / 6.0;
+    }
     const double main = areas.empty() ? 0.0 : *std::max_element(areas.begin(), areas.end());
     geometry::Mesh out;
     std::vector<std::int64_t> remap(mesh.vertex_count(), -1);
     for (std::size_t t = 0; t < count; ++t) {
-        if (labels[t] < 0 || areas[sz(labels[t])] < 0.01 * main) {
+        const std::size_t id = sz(labels[t]);
+        if (areas[id] < 0.01 * main || volumes[id] <= 0.0) {
             continue;
         }
         std::uint32_t v[3];
@@ -1381,19 +1689,237 @@ geometry::Mesh cut_object(const geometry::Mesh& mesh, const FloorPlane& floor,
             const std::uint32_t i = idx[3 * t + k];
             if (remap[i] < 0) {
                 remap[i] = static_cast<std::int64_t>(out.vertex_count());
-                geometry::MeshVertex vertex = mesh.vertices()[i];
-                const Vector3d p = vertex.position.cast<double>();
-                const double h = floor.height(p);
-                if (h < cut) {
-                    vertex.position = (p + floor.normal * (cut - h)).cast<float>();
-                }
-                out.add_vertex(vertex);
+                out.add_vertex(mesh.vertices()[i]);
             }
             v[k] = static_cast<std::uint32_t>(remap[i]);
         }
         out.add_triangle(v[0], v[1], v[2]);
     }
     return out;
+}
+
+// Area share of the surface above `ignore_below` that no photo measured.
+double completed_share(const geometry::Mesh& mesh, const TsdfVolume& volume,
+                       const FloorPlane& floor, double ignore_below) {
+    const double voxel = volume.voxel_size();
+    const std::uint32_t* idx = mesh.indices();
+    double total = 0.0;
+    double completed = 0.0;
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const Vector3d a = vertex_at(mesh, idx[3 * t]);
+        const Vector3d b = vertex_at(mesh, idx[3 * t + 1]);
+        const Vector3d c = vertex_at(mesh, idx[3 * t + 2]);
+        const Vector3d mid = (a + b + c) / 3.0;
+        if (floor.height(mid) < ignore_below) {
+            continue;
+        }
+        const double area = 0.5 * (b - a).cross(c - a).norm();
+        total += area;
+        const VoxelSample s = read_voxel(volume, static_cast<int>(std::floor(mid.x() / voxel)),
+                                         static_cast<int>(std::floor(mid.y() / voxel)),
+                                         static_cast<int>(std::floor(mid.z() / voxel)));
+        completed += s.obs < 2 ? area : 0.0;
+    }
+    return total > 0.0 ? completed / total : 0.0;
+}
+
+// ---- 8. colour --------------------------------------------------------------
+
+// Vertex colours from the photos that see the vertex. Head-on and close views
+// win; a sample far from the median brightness (highlight, passing shadow,
+// a strap in front) is dropped. Vertices no photo sees take the colour of
+// their neighbours.
+void paint(geometry::Mesh& mesh, const std::vector<View>& views, const Camera& cam,
+           std::uint32_t max_views, std::uint32_t threads) {
+    std::vector<const View*> used;
+    for (const View& v : views) {
+        if (v.photo->has_chroma()) {
+            used.push_back(&v);
+        }
+    }
+    const std::size_t count = mesh.vertex_count();
+    if (used.empty() || count == 0) {
+        return;
+    }
+    if (used.size() > max_views) {
+        std::vector<const View*> thinned;
+        for (std::size_t i = 0; i < max_views; ++i) {
+            thinned.push_back(used[i * (used.size() - 1) / (max_views - 1)]);
+        }
+        used = std::move(thinned);
+    }
+
+    std::vector<Vector3d> normals(count, Vector3d::Zero());
+    const std::uint32_t* idx = mesh.indices();
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const Vector3d a = vertex_at(mesh, idx[3 * t]);
+        const Vector3d n = (vertex_at(mesh, idx[3 * t + 1]) - a)
+                               .cross(vertex_at(mesh, idx[3 * t + 2]) - a);
+        for (std::size_t k = 0; k < 3; ++k) {
+            normals[idx[3 * t + k]] += n;
+        }
+    }
+    for (Vector3d& n : normals) {
+        n /= std::max(n.norm(), 1e-15);
+    }
+
+    // The best few samples per vertex: weight, Y, Cb, Cr.
+    constexpr std::size_t kKeep = 6;
+    using Sample = std::array<float, 4>;
+    std::vector<std::array<Sample, kKeep>> best(count);
+    for (auto& b : best) {
+        b.fill(Sample{0.0f, 0.0f, 0.0f, 0.0f});
+    }
+    Sweep frame;
+    frame.w = cam.width;
+    frame.h = cam.height;
+    frame.fx = cam.fx;
+    frame.fy = cam.fy;
+    // One batch of views at a time: visibility in parallel, then vertices.
+    for (std::size_t from = 0; from < used.size(); from += threads) {
+        const std::size_t batch = std::min<std::size_t>(threads, used.size() - from);
+        std::vector<Plane> depth(batch);
+        std::vector<DepthView> eye(batch);
+        parallel_for(batch, threads, [&](std::size_t b) {
+            eye[b].view = used[from + b];
+            eye[b].cx = cam.cx;
+            eye[b].cy = cam.cy;
+            depth[b] = render_depth(mesh, frame, eye[b]);
+        });
+        constexpr std::size_t kChunk = 8192;
+        parallel_for((count + kChunk - 1) / kChunk, threads, [&](std::size_t chunk) {
+            const std::size_t end = std::min(count, (chunk + 1) * kChunk);
+            for (std::size_t i = chunk * kChunk; i < end; ++i) {
+                const Vector3d p = vertex_at(mesh, i);
+                for (std::size_t b = 0; b < batch; ++b) {
+                    const View& v = *used[from + b];
+                    const Vector3d c = v.r * p + v.t;
+                    if (c.z() < 0.05) {
+                        continue;
+                    }
+                    const double facing = normals[i].dot((v.center() - p).normalized());
+                    const int x = static_cast<int>(std::lround(c.x() / c.z() * cam.fx + cam.cx));
+                    const int y = static_cast<int>(std::lround(c.y() / c.z() * cam.fy + cam.cy));
+                    if (facing < 0.15 || x < 3 || y < 3 || x >= cam.width - 3 ||
+                        y >= cam.height - 3) {
+                        continue;
+                    }
+                    const float z = static_cast<float>(c.z());
+                    bool hidden = false;
+                    bool outline = false;
+                    for (int oy = -2; oy <= 2; oy += 2) {
+                        for (int ox = -2; ox <= 2; ox += 2) {
+                            const float d = depth[b][sz((y + oy) * cam.width + x + ox)];
+                            hidden = hidden || (d > 0.0f && d < z - 0.012f);
+                            outline = outline || d <= 0.0f || d > z + 0.03f;
+                        }
+                    }
+                    if (hidden) {
+                        continue;
+                    }
+                    double w = facing * facing * facing / (c.z() * c.z());
+                    w *= outline ? 0.05 : 1.0;
+                    const Vector2d uv = cam.project(c);
+                    const std::array<float, 3> ycc = v.photo->sample(uv.x(), uv.y());
+                    Sample s{static_cast<float>(w), ycc[0], ycc[1], ycc[2]};
+                    for (Sample& slot : best[i]) {
+                        if (s[0] > slot[0]) {
+                            std::swap(s, slot);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    std::vector<std::array<float, 3>> color(count, {0.0f, 128.0f, 128.0f});
+    std::vector<char> known(count, 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        std::size_t n = 0;
+        std::array<float, kKeep> luma{};
+        while (n < kKeep && best[i][n][0] > 0.0f) {
+            luma[n] = best[i][n][1];
+            ++n;
+        }
+        if (n == 0) {
+            continue;
+        }
+        std::sort(luma.begin(), luma.begin() + static_cast<std::ptrdiff_t>(n));
+        const float median = luma[n / 2];
+        float total = 0.0f;
+        std::array<float, 3> sum{};
+        for (std::size_t k = 0; k < n; ++k) {
+            const Sample& s = best[i][k];
+            if (std::fabs(s[1] - median) > 30.0f) {
+                continue;
+            }
+            total += s[0];
+            for (std::size_t c = 0; c < 3; ++c) {
+                sum[c] += s[0] * s[c + 1];
+            }
+        }
+        for (std::size_t c = 0; c < 3; ++c) {
+            color[i][c] = sum[c] / total;
+        }
+        known[i] = 1;
+    }
+
+    // Spread into unseen areas, one ring per round.
+    std::vector<std::array<float, 4>> gather(count);
+    for (int round = 0; round < 400; ++round) {
+        std::fill(gather.begin(), gather.end(), std::array<float, 4>{});
+        for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+            for (std::size_t k = 0; k < 3; ++k) {
+                const std::uint32_t to = idx[3 * t + k];
+                for (std::size_t o = 1; o < 3 && known[to] == 0; ++o) {
+                    const std::uint32_t source = idx[3 * t + (k + o) % 3];
+                    if (known[source] != 0) {
+                        gather[to][0] += 1.0f;
+                        for (std::size_t c = 0; c < 3; ++c) {
+                            gather[to][c + 1] += color[source][c];
+                        }
+                    }
+                }
+            }
+        }
+        bool spread = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (known[i] == 0 && gather[i][0] > 0.0f) {
+                for (std::size_t c = 0; c < 3; ++c) {
+                    color[i][c] = gather[i][c + 1] / gather[i][0];
+                }
+                known[i] = 1;
+                spread = true;
+            }
+        }
+        if (!spread) {
+            break;
+        }
+    }
+
+    std::vector<std::uint8_t> rgb;
+    rgb.reserve(3 * count);
+    for (const auto& c : color) {
+        const float cb = c[1] - 128.0f;
+        const float cr = c[2] - 128.0f;
+        for (const float v : {c[0] + 1.402f * cr, c[0] - 0.344f * cb - 0.714f * cr,
+                              c[0] + 1.772f * cb}) {
+            rgb.push_back(static_cast<std::uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f)));
+        }
+    }
+    mesh.set_colors(std::move(rgb));
+}
+
+// Turns the mesh around `pivot` so that the floor is exactly level: ARCore's
+// gravity can be a degree off, enough to lift one end of a printed model.
+void level(geometry::Mesh& mesh, const FloorPlane& floor, const Vector3d& pivot) {
+    const Matrix3d r =
+        Eigen::Quaterniond::FromTwoVectors(floor.normal, Vector3d::UnitY()).toRotationMatrix();
+    for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
+        geometry::MeshVertex& v = mesh.vertices_mut()[i];
+        v.position = (r * (v.position.cast<double>() - pivot) + pivot).cast<float>();
+        v.normal = r.cast<float>() * v.normal;
+    }
 }
 
 Result<geometry::Mesh, Error> polish(geometry::Mesh mesh, bool single_component,
@@ -1435,7 +1961,7 @@ Result<geometry::Mesh, Error> reconstruct_object(const Camera& cam,
                                                  const FloorPlane& floor, ObjectBox box,
                                                  double scene_voxel, std::uint32_t threads,
                                                  PhotoReconstructControl* control,
-                                                 double& voxel_out) {
+                                                 PhotoReconstructStats& stats) {
     // Down to the floor, and a margin for what the coarse pass missed.
     const double drop = std::max(floor.height(box.lo), 0.0) + 2.0 * scene_voxel;
     box.lo -= Vector3d(2.0 * scene_voxel, drop, 2.0 * scene_voxel);
@@ -1515,16 +2041,83 @@ Result<geometry::Mesh, Error> reconstruct_object(const Camera& cam,
     job.fallback = &scene;
     job.progress_from = 520;
     job.progress_to = 980;
-    auto fused = sweep_and_fuse(cam, sweep, maps, job, threads, control);
+    TsdfVolume volume(TsdfConfig{job.voxel, job.truncation});
+    auto fused = sweep_and_fuse(cam, sweep, maps, job, threads, control, volume);
     if (!fused) {
-        return fused;
+        return make_unexpected(fused.error());
     }
-    voxel_out = static_cast<double>(job.voxel);
-    const double cut = std::max(3.0 * floor.rms, 1.5 * voxel_out);
-    return polish(cut_object(fused.value(), floor, box, cut), false, center);
+    const double voxel = static_cast<double>(job.voxel);
+    const double cut = std::max(3.0 * floor.rms, 1.5 * voxel);
+    auto closed = close_object(volume, maps, sweep, floor, box, cut, threads);
+    if (!closed) {
+        return closed;
+    }
+    auto mesh = polish(main_pieces(closed.value()), false, center);
+    if (mesh) {
+        stats.voxel_m = voxel;
+        stats.completed_share =
+            completed_share(mesh.value(), volume, floor, cut + 1.5 * voxel);
+    }
+    return mesh;
 }
 
 }  // namespace
+
+std::array<float, 3> PhotoFrame::sample(double x, double y) const {
+    const auto bilinear = [](const std::uint8_t* data, std::size_t w, std::size_t h,
+                             std::size_t stride, double u, double v) {
+        u = std::clamp(u, 0.0, static_cast<double>(w - 1));
+        v = std::clamp(v, 0.0, static_cast<double>(h - 1));
+        const std::size_t x0 = static_cast<std::size_t>(u);
+        const std::size_t y0 = static_cast<std::size_t>(v);
+        const std::size_t x1 = std::min(x0 + 1, w - 1);
+        const std::size_t y1 = std::min(y0 + 1, h - 1);
+        const float fu = static_cast<float>(u - static_cast<double>(x0));
+        const float fv = static_cast<float>(v - static_cast<double>(y0));
+        const auto at = [&](std::size_t px, std::size_t py) {
+            return static_cast<float>(data[(py * w + px) * stride]);
+        };
+        return (at(x0, y0) * (1.0f - fu) + at(x1, y0) * fu) * (1.0f - fv) +
+               (at(x0, y1) * (1.0f - fu) + at(x1, y1) * fu) * fv;
+    };
+    const std::size_t cw = (width + 1) / 2;
+    const std::size_t ch = (height + 1) / 2;
+    const double u = 0.5 * (x - 0.5);
+    const double v = 0.5 * (y - 0.5);
+    return {bilinear(gray.data(), width, height, 1, x, y),
+            bilinear(chroma.data(), cw, ch, 2, u, v),
+            bilinear(chroma.data() + 1, cw, ch, 2, u, v)};
+}
+
+void PhotoFrame::set_argb(const std::uint32_t* argb, std::uint32_t w, std::uint32_t h) {
+    width = w;
+    height = h;
+    const std::size_t cw = (static_cast<std::size_t>(w) + 1) / 2;
+    const std::size_t ch = (static_cast<std::size_t>(h) + 1) / 2;
+    gray.resize(static_cast<std::size_t>(w) * h);
+    std::vector<int> sum(cw * ch * 3, 0);
+    for (std::size_t y = 0; y < h; ++y) {
+        for (std::size_t x = 0; x < w; ++x) {
+            const std::uint32_t p = argb[y * w + x];
+            const int r = static_cast<int>((p >> 16) & 0xFFu);
+            const int g = static_cast<int>((p >> 8) & 0xFFu);
+            const int b = static_cast<int>(p & 0xFFu);
+            gray[y * w + x] =
+                static_cast<std::uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
+            int* s = &sum[((y / 2) * cw + x / 2) * 3];
+            s[0] += -43 * r - 85 * g + 128 * b;
+            s[1] += 128 * r - 107 * g - 21 * b;
+            s[2] += 1;
+        }
+    }
+    chroma.resize(cw * ch * 2);
+    for (std::size_t i = 0; i < cw * ch; ++i) {
+        for (std::size_t c = 0; c < 2; ++c) {
+            chroma[2 * i + c] = static_cast<std::uint8_t>(
+                std::clamp(128 + sum[3 * i + c] / (256 * sum[3 * i + 2]), 0, 255));
+        }
+    }
+}
 
 Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& photos,
                                                  const PhotoReconstructConfig& config,
@@ -1774,7 +2367,12 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
     job.views = config.max_depth_views;
     job.progress_from = 310;
     job.progress_to = config.isolate_object ? 510 : 980;
-    auto coarse = sweep_and_fuse(cam, sweep, maps, job, threads, control);
+    TsdfVolume volume(TsdfConfig{job.voxel, job.truncation});
+    auto fused = sweep_and_fuse(cam, sweep, maps, job, threads, control, volume);
+    if (!fused) {
+        return make_unexpected(fused.error());
+    }
+    auto coarse = SurfaceExtractor::extract(volume, SurfaceExtractorConfig{2});
     if (!coarse) {
         return coarse;
     }
@@ -1782,6 +2380,7 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
     if (!whole) {
         return whole;
     }
+    paint(whole.value(), solid_views, cam, config.color_views, threads);
     if (scene != nullptr) {
         *scene = whole.value();
     }
@@ -1794,10 +2393,15 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
             find_object(whole.value(), floor, target, distance, voxel, box)) {
             local.floor_rms_m = floor.rms;
             auto object = reconstruct_object(cam, solid_views, config, whole.value(), floor, box,
-                                             voxel, threads, control, local.voxel_m);
+                                             voxel, threads, control, local);
             if (object) {
                 local.object_isolated = true;
+                paint(object.value(), solid_views, cam, config.color_views, threads);
                 whole = std::move(object);
+                level(whole.value(), floor, target);
+                if (scene != nullptr) {
+                    level(*scene, floor, target);
+                }
             } else if (object.error().code == CoreError::Cancelled) {
                 return object;
             }

@@ -147,6 +147,9 @@ object CamlidarCapture {
     /** Flat triangle vertex indices (3 per face) of the EDITED mesh. */
     external fun scanMeshEditedIndices(): IntArray?
 
+    /** Vertex colours of the edited mesh, r g b bytes; empty without colour. */
+    external fun scanMeshEditedColors(): ByteArray?
+
     // ---- P1: .cmlscan v1 keyframe-RGB track ----
 
     /**
@@ -193,8 +196,8 @@ object CamlidarCapture {
     /** Stages keyframe [index] and returns its JPEG for decoding. */
     external fun scanPhotoLoad(index: Int): ByteArray?
 
-    /** Grayscale pixels of the keyframe staged last. */
-    external fun scanPhotoSetGray(gray: ByteArray, width: Int, height: Int): Int
+    /** ARGB pixels of the keyframe staged last. */
+    external fun scanPhotoSetArgb(argb: IntArray, width: Int, height: Int): Int
 
     /** Blocking reconstruction; always ends the job. CoreError code. */
     external fun scanPhotoRun(threads: Int): Int
@@ -208,7 +211,8 @@ object CamlidarCapture {
     external fun scanPhotoStats(): LongArray?
 
     /**
-     * What the viewer shows: [source, photos used, voxel in 0.1 mm].
+     * What the viewer shows: [source, photos used, voxel in 0.1 mm, percent
+     * of the object surface completed without photos].
      * Source: 0 depth scan, 1 photos (whole scene), 2 photos (object only),
      * 3 photos (object, floor shown again).
      */

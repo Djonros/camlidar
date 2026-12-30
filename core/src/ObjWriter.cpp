@@ -57,6 +57,7 @@ Result<void, Error> write_ascii_obj(const ::camlidar::geometry::Mesh& mesh, cons
     out += "# Camlidar deterministic export\n";
 
     const int precision = options.float_precision;
+    const std::uint8_t* colors = mesh.has_colors() ? mesh.colors() : nullptr;
     for (std::size_t i = 0; i < vertex_count; ++i) {
         const ::camlidar::geometry::MeshVertex& v = vertices[i];
         out += "v ";
@@ -65,6 +66,11 @@ Result<void, Error> write_ascii_obj(const ::camlidar::geometry::Mesh& mesh, cons
         append_float(out, v.position.y(), precision);
         out += ' ';
         append_float(out, v.position.z(), precision);
+        // Widely supported extension (MeshLab, Blender): r g b in 0..1.
+        for (std::size_t c = 0; colors != nullptr && c < 3; ++c) {
+            out += ' ';
+            append_float(out, static_cast<float>(colors[i * 3 + c]) / 255.0f, 4);
+        }
         out += '\n';
     }
     for (std::size_t i = 0; i < vertex_count; ++i) {

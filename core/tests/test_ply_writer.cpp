@@ -1,6 +1,7 @@
 #include "doctest.h"
 
 #include "camlidar/geometry/Mesh.h"
+#include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
 #include "camlidar/license/Entitlement.h"
 #include "camlidar/license/LicenseTypes.h"
@@ -148,6 +149,33 @@ TEST_CASE("PLY header declares exact counts and properties") {
     CHECK(text.find("property float x\n") != std::string::npos);
     CHECK(text.find("property float nx\n") != std::string::npos);
     CHECK(text.find("property list uchar int vertex_indices\n") != std::string::npos);
+}
+
+TEST_CASE("PLY and OBJ carry vertex colours only when the mesh has them") {
+    ensure_test_entitlement();
+    const std::string path = ply_path();
+    Mesh mesh = make_tetrahedron();
+    const auto dump = [&](auto writer) {
+        REQUIRE(writer.write(mesh, path.c_str(), ExportOptions{}).is_ok());
+        const auto raw = read_all(path);
+        return std::string(raw.data(), raw.size());
+    };
+    CHECK(dump(PlyWriter{}).find("property uchar red") == std::string::npos);
+
+    mesh.set_colors({255, 128, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+    REQUIRE(mesh.has_colors());
+    const std::string ply = dump(PlyWriter{});
+    CHECK(ply.find("property float nz\nproperty uchar red\nproperty uchar green\n"
+                   "property uchar blue\nelement face") != std::string::npos);
+    CHECK(ply.find("0 0 0 0 0 -1 255 128 0\n") != std::string::npos);
+    CHECK(ply.find("0 0 1 0 0 1 7 8 9\n") != std::string::npos);
+    CHECK(dump(camlidar::export_::ObjWriter{}).find("v 0 0 0 1 0.502 0\n") !=
+          std::string::npos);
+
+    // A colour array that does not match the vertices is ignored.
+    mesh.add_vertex(MeshVertex{});
+    CHECK_FALSE(mesh.has_colors());
+    CHECK(dump(PlyWriter{}).find("uchar red") == std::string::npos);
 }
 
 TEST_CASE("PLY round trip at precision 9 restores identical float bits") {
