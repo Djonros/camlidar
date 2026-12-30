@@ -206,4 +206,14 @@ object CamlidarCapture {
 
     /** [frames used, tracks, reprojection px * 100, prior f, refined f]. */
     external fun scanPhotoStats(): LongArray?
+
+    /**
+     * What the viewer shows: [source, photos used, voxel in 0.1 mm].
+     * Source: 0 depth scan, 1 photos (whole scene), 2 photos (object only),
+     * 3 photos (object, floor shown again).
+     */
+    external fun scanMeshSource(): LongArray?
+
+    /** Shows or hides the floor of a photo mesh, for viewer and export. */
+    external fun scanSetPhotoFloor(show: Boolean)
 }

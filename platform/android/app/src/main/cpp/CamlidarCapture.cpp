@@ -159,6 +159,10 @@ void reset_mesh_edit_locked() {
 // what the viewer shows and scanExport writes; new depth frames, a replay or
 // a reset drop it. Guarded by g_fusion_mutex.
 std::optional<camlidar::geometry::Mesh> g_photo_mesh;
+// The whole scene of the same job, kept when g_photo_mesh is the object
+// without the floor; g_photo_with_floor selects what is shown and exported.
+std::optional<camlidar::geometry::Mesh> g_photo_scene;
+bool g_photo_with_floor = false;
 std::uint64_t g_scan_generation = 0;  // bumped by scanStart / scanReset
 
 // Photo job: frames are staged by one worker thread, then scanPhotoRun
@@ -171,6 +175,7 @@ std::atomic<bool> g_photo_busy{false};
 void drop_photo_mesh_locked() {
     if (g_photo_mesh.has_value()) {
         g_photo_mesh.reset();
+        g_photo_scene.reset();
         ++g_mesh_edit_version;
         g_edited_valid = false;
     }
@@ -180,7 +185,8 @@ void drop_photo_mesh_locked() {
 // checked g_fusion.
 camlidar::Result<camlidar::geometry::Mesh, camlidar::Error> current_mesh_locked() {
     if (g_photo_mesh.has_value()) {
-        return camlidar::geometry::Mesh(*g_photo_mesh);
+        return camlidar::geometry::Mesh(
+            g_photo_with_floor && g_photo_scene.has_value() ? *g_photo_scene : *g_photo_mesh);
     }
     return g_fusion->build_mesh();
 }
@@ -1499,8 +1505,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoRun(JNIEnv* /*env*/, jobject /*thi
     camlidar::capture::PhotoReconstructConfig config;
     config.threads = static_cast<std::uint32_t>(std::clamp<jint>(threads, 1, 6));
     camlidar::capture::PhotoReconstructStats stats;
+    camlidar::geometry::Mesh scene;
     auto mesh = camlidar::capture::reconstruct_photos(g_photo_frames, config, &stats,
-                                                      &g_photo_control);
+                                                      &g_photo_control, &scene);
     std::vector<camlidar::capture::PhotoFrame>().swap(g_photo_frames);
     jint rc = 0;
     {
@@ -1512,6 +1519,13 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoRun(JNIEnv* /*env*/, jobject /*thi
             rc = error_code(camlidar::Error{camlidar::CoreError::Cancelled, 7});
         } else {
             g_photo_mesh = std::move(mesh.value());
+            g_photo_scene.reset();
+            if (stats.object_isolated) {
+                g_photo_scene = std::move(scene);
+            }
+            g_photo_with_floor = false;
+            // Crop and scale of the previous model make no sense here.
+            g_mesh_edit = camlidar::capture::MeshEditConfig{};
             ++g_mesh_edit_version;
             g_edited_valid = false;
             rc = ok();
@@ -1549,6 +1563,38 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoStats(JNIEnv* env, jobject /*thiz*
         env->SetLongArrayRegion(out, 0, 5, stats);
     }
     return out;
+}
+
+// What the viewer shows: [source, photos used, voxel size in 0.1 mm].
+// Source: 0 = depth scan, 1 = photos, whole scene (no separate object),
+// 2 = photos, object only, 3 = photos, object with the floor shown again.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshSource(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    jlong info[3] = {0, 0, 0};
+    if (g_photo_mesh.has_value()) {
+        info[0] = !g_photo_scene.has_value() ? 1 : (g_photo_with_floor ? 3 : 2);
+        info[1] = static_cast<jlong>(g_photo_stats.frames_used);
+        info[2] = static_cast<jlong>(std::lround(g_photo_stats.voxel_m * 10000.0));
+    }
+    jlongArray out = env->NewLongArray(3);
+    if (out != nullptr) {
+        env->SetLongArrayRegion(out, 0, 3, info);
+    }
+    return out;
+}
+
+// Switches a photo mesh between the bare object and the whole scene.
+JNIEXPORT void JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanSetPhotoFloor(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                       jboolean show) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    const bool with_floor = show == JNI_TRUE;
+    if (with_floor != g_photo_with_floor) {
+        g_photo_with_floor = with_floor;
+        ++g_mesh_edit_version;
+        g_edited_valid = false;
+    }
 }
 
 }  // extern "C"

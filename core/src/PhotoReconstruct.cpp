@@ -622,6 +622,10 @@ constexpr int kPatch = 3;  // NCC window radius
 
 struct DepthView {
     const View* view = nullptr;
+    double cx = 0.0;  // principal point; differs per view for crops
+    double cy = 0.0;
+    double near_m = 0.0;
+    double far_m = 0.0;
     Plane gray;
     Plane depth;     // 0 = no estimate
     Plane filtered;  // NaN = rejected
@@ -632,15 +636,12 @@ struct Sweep {
     int h = 0;
     double fx = 0.0;
     double fy = 0.0;
-    double cx = 0.0;
-    double cy = 0.0;
-    double near_m = 0.0;
-    double far_m = 0.0;
+    double tolerance = 0.012;  // cross-check, share of the depth
     Plane window;  // pixels inside the NCC window (smaller at borders)
 
-    [[nodiscard]] double depth_at(double plane) const {
-        const double a = 1.0 / far_m;
-        return 1.0 / (a + (1.0 / near_m - a) * plane / (kPlanes - 1));
+    [[nodiscard]] static double depth_at(const DepthView& v, double plane) {
+        const double a = 1.0 / v.far_m;
+        return 1.0 / (a + (1.0 / v.near_m - a) * plane / (kPlanes - 1));
     }
 
     void box_sum(const Plane& src, Plane& out) const {
@@ -707,16 +708,16 @@ void Sweep::run(DepthView& ref, const std::vector<const DepthView*>& sources) co
     Plane best(n);
     Plane second(n);
     Matrix3d k_inv;
-    k_inv << 1.0 / fx, 0.0, -cx / fx, 0.0, 1.0 / fy, -cy / fy, 0.0, 0.0, 1.0;
-    Matrix3d k;
-    k << fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0;
+    k_inv << 1.0 / fx, 0.0, -ref.cx / fx, 0.0, 1.0 / fy, -ref.cy / fy, 0.0, 0.0, 1.0;
     for (int plane = 0; plane < kPlanes; ++plane) {
         std::fill(best.begin(), best.end(), 1.0f);
         std::fill(second.begin(), second.end(), 1.0f);
-        const double depth = depth_at(plane);
+        const double depth = depth_at(ref, plane);
         for (const DepthView* src : sources) {
             const Matrix3d r = src->view->r * ref.view->r.transpose();
             const Vector3d t = src->view->t - r * ref.view->t;
+            Matrix3d k;
+            k << fx, 0.0, src->cx, 0.0, fy, src->cy, 0.0, 0.0, 1.0;
             const Eigen::Matrix3f m = (k * r * k_inv * depth).cast<float>();
             const Eigen::Vector3f o = (k * t).cast<float>() + m.col(2);
             for (int y = 0; y < h; ++y) {
@@ -792,7 +793,7 @@ void Sweep::run(DepthView& ref, const std::vector<const DepthView*>& sources) co
         const double r = s[b + 1];
         const double curve = l + r - 2.0 * m;
         const double shift = curve > 0.0 ? 0.5 * (l - r) / curve : 0.0;
-        ref.depth[i] = static_cast<float>(depth_at(b + shift));
+        ref.depth[i] = static_cast<float>(depth_at(ref, b + shift));
     }
 }
 
@@ -870,7 +871,7 @@ void Sweep::cross_check(DepthView& ref, const std::vector<const DepthView*>& oth
                 continue;
             }
             const Vector3d world =
-                r_inv * (Vector3d((x - cx) / fx * d, (y - cy) / fy * d, d) - ref.view->t);
+                r_inv * (Vector3d((x - ref.cx) / fx * d, (y - ref.cy) / fy * d, d) - ref.view->t);
             int agree = 0;
             double sum = d;
             for (const DepthView* o : others) {
@@ -878,15 +879,15 @@ void Sweep::cross_check(DepthView& ref, const std::vector<const DepthView*>& oth
                 if (p.z() <= 0.0) {
                     continue;
                 }
-                const double u = p.x() / p.z() * fx + cx;
-                const double v = p.y() / p.z() * fy + cy;
+                const double u = p.x() / p.z() * fx + o->cx;
+                const double v = p.y() / p.z() * fy + o->cy;
                 if (!(u > -0.5) || !(v > -0.5) || !(u < w - 0.5) || !(v < h - 0.5)) {
                     continue;
                 }
                 const double e = static_cast<double>(
                     o->depth[sz(static_cast<int>(std::lround(v)) * w +
                                 static_cast<int>(std::lround(u)))]);
-                if (e > 0.0 && std::fabs(e - p.z()) < 0.012 * p.z()) {
+                if (e > 0.0 && std::fabs(e - p.z()) < tolerance * p.z()) {
                     ++agree;
                     sum += d + (e - p.z());
                 }
@@ -899,16 +900,17 @@ void Sweep::cross_check(DepthView& ref, const std::vector<const DepthView*>& oth
 }
 
 // Pinhole view of the photo at depth-map resolution, radial term removed.
-Plane undistorted_gray(const PhotoFrame& photo, const Camera& cam, const Sweep& sweep) {
+Plane undistorted_gray(const PhotoFrame& photo, const Camera& cam, const Sweep& sweep,
+                       const DepthView& view) {
     Plane src(photo.gray.begin(), photo.gray.end());
-    if (cam.width > sweep.w * 5 / 4) {
+    if (cam.fx > sweep.fx * 1.25) {
         blur5(src, cam.width, cam.height, true);
     }
     Plane out(sz(sweep.w * sweep.h), 0.0f);
     for (int y = 0; y < sweep.h; ++y) {
         for (int x = 0; x < sweep.w; ++x) {
             const Vector2d p = cam.project(
-                Vector3d((x - sweep.cx) / sweep.fx, (y - sweep.cy) / sweep.fy, 1.0));
+                Vector3d((x - view.cx) / sweep.fx, (y - view.cy) / sweep.fy, 1.0));
             const double u = std::clamp(p.x(), 0.0, cam.width - 1.001);
             const double v = std::clamp(p.y(), 0.0, cam.height - 1.001);
             const int iu = static_cast<int>(u);
@@ -924,6 +926,497 @@ Plane undistorted_gray(const PhotoFrame& photo, const Camera& cam, const Sweep& 
     return out;
 }
 
+double sight_angle(const Vector3d& target, const View& a, const View& b) {
+    const Vector3d u = (a.center() - target).normalized();
+    const Vector3d v = (b.center() - target).normalized();
+    return std::acos(std::clamp(u.dot(v), -1.0, 1.0));
+}
+
+// ---- 5. fusion --------------------------------------------------------------
+
+// Depth of the coarse scene mesh from one view; 0 where nothing or only the
+// back of a surface is visible.
+Plane render_depth(const geometry::Mesh& mesh, const Sweep& sweep, const DepthView& view) {
+    constexpr float kFar = 1e9f;
+    Plane depth(sz(sweep.w * sweep.h), kFar);
+    std::vector<char> back(depth.size(), 0);
+    std::vector<Vector3d> px(mesh.vertex_count());  // u, v, 1 / z
+    for (std::size_t i = 0; i < px.size(); ++i) {
+        const Vector3d p =
+            view.view->r * mesh.vertices()[i].position.cast<double>() + view.view->t;
+        px[i] = p.z() > 0.05 ? Vector3d(p.x() / p.z() * sweep.fx + view.cx,
+                                        p.y() / p.z() * sweep.fy + view.cy, 1.0 / p.z())
+                             : Vector3d(0.0, 0.0, -1.0);
+    }
+    const std::uint32_t* idx = mesh.indices();
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const Vector3d& a = px[idx[3 * t]];
+        const Vector3d& b = px[idx[3 * t + 1]];
+        const Vector3d& c = px[idx[3 * t + 2]];
+        if (a.z() <= 0.0 || b.z() <= 0.0 || c.z() <= 0.0) {
+            continue;
+        }
+        const double area =
+            (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+        const double x0 = std::max(std::ceil(std::min({a.x(), b.x(), c.x()})), 0.0);
+        const double x1 = std::min(std::floor(std::max({a.x(), b.x(), c.x()})), sweep.w - 1.0);
+        const double y0 = std::max(std::ceil(std::min({a.y(), b.y(), c.y()})), 0.0);
+        const double y1 = std::min(std::floor(std::max({a.y(), b.y(), c.y()})), sweep.h - 1.0);
+        if (std::fabs(area) < 1e-9 || x1 < x0 || y1 < y0) {
+            continue;
+        }
+        for (int y = static_cast<int>(y0); y <= static_cast<int>(y1); ++y) {
+            for (int x = static_cast<int>(x0); x <= static_cast<int>(x1); ++x) {
+                const double wb =
+                    ((x - a.x()) * (c.y() - a.y()) - (y - a.y()) * (c.x() - a.x())) / area;
+                const double wc =
+                    ((b.x() - a.x()) * (y - a.y()) - (b.y() - a.y()) * (x - a.x())) / area;
+                if (wb < 0.0 || wc < 0.0 || wb + wc > 1.0) {
+                    continue;
+                }
+                const float z = static_cast<float>(
+                    1.0 / (a.z() + wb * (b.z() - a.z()) + wc * (c.z() - a.z())));
+                const std::size_t i = sz(y * sweep.w + x);
+                if (z < depth[i]) {
+                    depth[i] = z;
+                    // Outward winding is counter-clockwise; image Y is down.
+                    back[i] = area > 0.0 ? 1 : 0;
+                }
+            }
+        }
+    }
+    for (std::size_t i = 0; i < depth.size(); ++i) {
+        if (back[i] != 0 || depth[i] >= kFar) {
+            depth[i] = 0.0f;
+        }
+    }
+    return depth;
+}
+
+// Smooth patches carry too little texture at full resolution, yet the coarse
+// pass saw them. Take its surface where the fine depth is missing, but not
+// near depth steps: coarse outlines are fatter than the object.
+void fill_from_scene(const geometry::Mesh& mesh, const Sweep& sweep, DepthView& view) {
+    const Plane coarse = render_depth(mesh, sweep, view);
+    constexpr int kMargin = 5;
+    for (int y = kMargin; y < sweep.h - kMargin; ++y) {
+        for (int x = kMargin; x < sweep.w - kMargin; ++x) {
+            const std::size_t i = sz(y * sweep.w + x);
+            const float d = coarse[i];
+            if (std::isfinite(view.filtered[i]) || d <= 0.0f) {
+                continue;
+            }
+            bool flat = true;
+            for (int oy = -kMargin; oy <= kMargin && flat; ++oy) {
+                for (int ox = -kMargin; ox <= kMargin; ++ox) {
+                    if (std::fabs(coarse[sz((y + oy) * sweep.w + x + ox)] - d) > 0.03f * d) {
+                        flat = false;
+                        break;
+                    }
+                }
+            }
+            if (flat) {
+                view.filtered[i] = d;
+            }
+        }
+    }
+}
+
+struct FusionJob {
+    Vector3d target = Vector3d::Zero();
+    double radius = 0.0;  // clip sphere around the target
+    float voxel = 0.0f;
+    float truncation = 0.0f;
+    std::uint32_t views = 0;  // reference views
+    int progress_from = 0;
+    int progress_to = 0;
+    const geometry::Mesh* fallback = nullptr;  // see fill_from_scene
+};
+
+// Depth maps for evenly spread reference views, cross-checked and fused.
+// `maps` carry the poses, principal points and depth ranges.
+Result<geometry::Mesh, Error> sweep_and_fuse(const Camera& cam, const Sweep& sweep,
+                                             std::vector<DepthView>& maps, const FusionJob& job,
+                                             std::uint32_t threads,
+                                             PhotoReconstructControl* control) {
+    const auto cancelled = [&] { return control != nullptr && control->cancel.load(); };
+    const auto progress = [&](double share) {
+        if (control != nullptr) {
+            control->permille.store(job.progress_from +
+                                    static_cast<int>((job.progress_to - job.progress_from) *
+                                                     share));
+        }
+    };
+    parallel_for(maps.size(), threads, [&](std::size_t i) {
+        maps[i].gray = undistorted_gray(*maps[i].view->photo, cam, sweep, maps[i]);
+    });
+    std::vector<std::size_t> refs;
+    const std::size_t ref_count = std::min<std::size_t>(maps.size(), std::max(job.views, 4u));
+    for (std::size_t i = 0; i < ref_count; ++i) {
+        refs.push_back(i * (maps.size() - 1) / (ref_count - 1));
+    }
+    std::atomic<int> swept{0};
+    parallel_for(refs.size(), threads, [&](std::size_t q) {
+        if (cancelled()) {
+            return;
+        }
+        DepthView& ref = maps[refs[q]];
+        // Four sources near 9 degrees of parallax, not next to each other.
+        std::vector<std::pair<double, std::size_t>> order;
+        for (std::size_t i = 0; i < maps.size(); ++i) {
+            const double a = sight_angle(job.target, *ref.view, *maps[i].view);
+            if (i != refs[q] && a > 0.05 && a < 0.6) {
+                order.emplace_back(std::fabs(a - 0.157), i);
+            }
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<const DepthView*> sources;
+        for (const auto& [score, i] : order) {
+            bool apart = true;
+            for (const DepthView* s : sources) {
+                apart = apart && sight_angle(job.target, *s->view, *maps[i].view) > 0.05;
+            }
+            if (apart) {
+                sources.push_back(&maps[i]);
+            }
+            if (sources.size() == 4) {
+                break;
+            }
+        }
+        sweep.run(ref, sources);
+        progress(0.9 * ++swept / static_cast<double>(refs.size()));
+    });
+    if (cancelled()) {
+        return make_unexpected(Error{CoreError::Cancelled, 0});
+    }
+    parallel_for(refs.size(), threads, [&](std::size_t q) {
+        std::vector<std::pair<double, std::size_t>> order;
+        for (const std::size_t i : refs) {
+            if (i != refs[q]) {
+                order.emplace_back(sight_angle(job.target, *maps[refs[q]].view, *maps[i].view),
+                                   i);
+            }
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<const DepthView*> others;
+        for (std::size_t i = 0; i < std::min<std::size_t>(order.size(), 8); ++i) {
+            others.push_back(&maps[order[i].second]);
+        }
+        sweep.cross_check(maps[refs[q]], others);
+        if (job.fallback != nullptr) {
+            fill_from_scene(*job.fallback, sweep, maps[refs[q]]);
+        }
+    });
+
+    TsdfVolume volume(TsdfConfig{job.voxel, job.truncation});
+    VolumeClip clip;
+    clip.enabled = true;
+    clip.radius = job.radius;
+    for (int i = 0; i < 3; ++i) {
+        clip.center[i] = job.target[i];
+    }
+    for (std::size_t q = 0; q < refs.size(); ++q) {
+        if (cancelled()) {
+            return make_unexpected(Error{CoreError::Cancelled, 0});
+        }
+        const DepthView& map = maps[refs[q]];
+        geometry::DepthFrameHeader header;
+        header.width = static_cast<std::uint32_t>(sweep.w);
+        header.height = static_cast<std::uint32_t>(sweep.h);
+        header.intrinsics = geometry::Intrinsics{sweep.fx,     sweep.fy,     map.cx + 0.5,
+                                                 map.cy + 0.5, header.width, header.height};
+        header.camera_pose.rotation = Eigen::Quaterniond(Matrix3d(map.view->r.transpose()));
+        header.camera_pose.translation = map.view->center();
+        auto done = volume.integrate(map.filtered.data(), map.filtered.size(), header, clip);
+        if (!done) {
+            return make_unexpected(done.error());
+        }
+        progress(0.9 + 0.1 * static_cast<double>(q + 1) / static_cast<double>(refs.size()));
+    }
+    if (volume.block_count() == 0) {
+        return make_unexpected(Error{CoreError::Unsupported, -2});
+    }
+    return SurfaceExtractor::extract(volume, SurfaceExtractorConfig{2});
+}
+
+// ---- 6. floor and object ----------------------------------------------------
+
+struct FloorPlane {
+    Vector3d normal = Vector3d::UnitY();  // up
+    double offset = 0.0;                  // height(p) = normal . p - offset
+    double rms = 0.0;
+
+    [[nodiscard]] double height(const Vector3d& p) const { return normal.dot(p) - offset; }
+};
+
+Vector3d vertex_at(const geometry::Mesh& mesh, std::size_t i) {
+    return mesh.vertices()[i].position.cast<double>();
+}
+
+// Largest nearly horizontal plane; world Y is up (ARCore). False when no
+// plane carries a fair share of the scene.
+bool find_floor(const geometry::Mesh& mesh, double voxel, FloorPlane& floor) {
+    const std::size_t count = mesh.vertex_count();
+    if (count < 500) {
+        return false;
+    }
+    std::vector<Vector3d> points;
+    const std::size_t step = std::max<std::size_t>(count / 6000, 1);
+    for (std::size_t i = 0; i < count; i += step) {
+        points.push_back(vertex_at(mesh, i));
+    }
+    std::mt19937 rng(11);
+    std::size_t best = 0;
+    const double band = 0.8 * voxel;
+    for (int it = 0; it < 600; ++it) {
+        const Vector3d& a = points[rng() % points.size()];
+        const Vector3d& b = points[rng() % points.size()];
+        const Vector3d& c = points[rng() % points.size()];
+        Vector3d n = (b - a).cross(c - a);
+        const double len = n.norm();
+        if (len < 1e-4) {
+            continue;
+        }
+        n *= (n.y() < 0.0 ? -1.0 : 1.0) / len;
+        if (n.y() < 0.95) {
+            continue;
+        }
+        const double d = n.dot(a);
+        std::size_t hits = 0;
+        for (const Vector3d& p : points) {
+            hits += std::fabs(n.dot(p) - d) < band ? 1u : 0u;
+        }
+        if (hits > best) {
+            best = hits;
+            floor.normal = n;
+            floor.offset = d;
+        }
+    }
+    if (best * 5 < points.size()) {
+        return false;
+    }
+    for (int it = 0; it < 4; ++it) {
+        Vector3d mean = Vector3d::Zero();
+        std::vector<const Vector3d*> in;
+        for (const Vector3d& p : points) {
+            if (std::fabs(floor.height(p)) < band) {
+                in.push_back(&p);
+                mean += p;
+            }
+        }
+        if (in.size() < 100) {
+            return false;
+        }
+        mean /= static_cast<double>(in.size());
+        Matrix3d cov = Matrix3d::Zero();
+        for (const Vector3d* p : in) {
+            cov += (*p - mean) * (*p - mean).transpose();
+        }
+        const Eigen::SelfAdjointEigenSolver<Matrix3d> eig(cov);
+        floor.normal = eig.eigenvectors().col(0);
+        if (floor.normal.y() < 0.0) {
+            floor.normal = -floor.normal;
+        }
+        floor.offset = floor.normal.dot(mean);
+        floor.rms = std::sqrt(std::max(eig.eigenvalues()[0], 0.0) /
+                              static_cast<double>(in.size()));
+    }
+    return floor.normal.y() > 0.9;
+}
+
+struct ObjectBox {
+    Vector3d lo = Vector3d::Constant(std::numeric_limits<double>::infinity());
+    Vector3d hi = Vector3d::Constant(-std::numeric_limits<double>::infinity());
+
+    void add(const Vector3d& p) {
+        lo = lo.cwiseMin(p);
+        hi = hi.cwiseMax(p);
+    }
+};
+
+// Per-triangle component labels over shared vertices, plus component areas.
+std::vector<int> label_triangles(const geometry::Mesh& mesh, const std::vector<char>& keep,
+                                 std::vector<double>& areas) {
+    std::vector<std::uint32_t> parent(mesh.vertex_count());
+    std::iota(parent.begin(), parent.end(), 0u);
+    const auto find = [&](std::uint32_t x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    const std::size_t count = mesh.triangle_count();
+    const std::uint32_t* idx = mesh.indices();
+    for (std::size_t t = 0; t < count; ++t) {
+        if (keep[t] == 0) {
+            continue;
+        }
+        for (std::size_t k = 1; k < 3; ++k) {
+            const std::uint32_t a = find(idx[3 * t]);
+            const std::uint32_t b = find(idx[3 * t + k]);
+            parent[std::max(a, b)] = std::min(a, b);
+        }
+    }
+    std::vector<int> ids(mesh.vertex_count(), -1);
+    std::vector<int> labels(count, -1);
+    areas.clear();
+    for (std::size_t t = 0; t < count; ++t) {
+        if (keep[t] == 0) {
+            continue;
+        }
+        int& id = ids[find(idx[3 * t])];
+        if (id < 0) {
+            id = static_cast<int>(areas.size());
+            areas.push_back(0.0);
+        }
+        labels[t] = id;
+        const Vector3d a = vertex_at(mesh, idx[3 * t]);
+        areas[sz(id)] += 0.5 * (vertex_at(mesh, idx[3 * t + 1]) - a)
+                                   .cross(vertex_at(mesh, idx[3 * t + 2]) - a)
+                                   .norm();
+    }
+    return labels;
+}
+
+// The thing the user walked around: the raised component with the most area
+// near the look-at point, plus raised pieces right next to it.
+bool find_object(const geometry::Mesh& mesh, const FloorPlane& floor, const Vector3d& target,
+                 double distance, double voxel, ObjectBox& box) {
+    const double raised = std::max(1.5 * voxel, 4.0 * floor.rms);
+    const std::size_t count = mesh.triangle_count();
+    const std::uint32_t* idx = mesh.indices();
+    std::vector<char> keep(count, 0);
+    for (std::size_t t = 0; t < count; ++t) {
+        keep[t] = 1;
+        for (std::size_t k = 0; k < 3; ++k) {
+            if (floor.height(vertex_at(mesh, idx[3 * t + k])) < raised) {
+                keep[t] = 0;
+            }
+        }
+    }
+    std::vector<double> areas;
+    const std::vector<int> labels = label_triangles(mesh, keep, areas);
+    if (areas.empty()) {
+        return false;
+    }
+    std::vector<ObjectBox> boxes(areas.size());
+    std::vector<double> score(areas.size(), 0.0);
+    const double falloff = 0.25 * distance;
+    for (std::size_t t = 0; t < count; ++t) {
+        if (labels[t] < 0) {
+            continue;
+        }
+        const std::size_t id = sz(labels[t]);
+        const Vector3d a = vertex_at(mesh, idx[3 * t]);
+        const Vector3d b = vertex_at(mesh, idx[3 * t + 1]);
+        const Vector3d c = vertex_at(mesh, idx[3 * t + 2]);
+        boxes[id].add(a);
+        boxes[id].add(b);
+        boxes[id].add(c);
+        Vector3d off = (a + b + c) / 3.0 - target;
+        off -= floor.normal * floor.normal.dot(off);
+        score[id] += 0.5 * (b - a).cross(c - a).norm() *
+                     std::exp(-off.squaredNorm() / (falloff * falloff));
+    }
+    const std::size_t main = static_cast<std::size_t>(
+        std::max_element(score.begin(), score.end()) - score.begin());
+    // Smaller than a matchbox: noise on an empty floor.
+    if (areas[main] < 0.002) {
+        return false;
+    }
+    box = boxes[main];
+    const Vector3d gap = Vector3d::Constant(3.0 * voxel);
+    for (bool grown = true; grown;) {
+        grown = false;
+        for (std::size_t i = 0; i < boxes.size(); ++i) {
+            const bool inside = (boxes[i].lo.array() >= box.lo.array()).all() &&
+                                (boxes[i].hi.array() <= box.hi.array()).all();
+            const bool touches =
+                (boxes[i].lo.array() <= (box.hi + gap).array()).all() &&
+                (boxes[i].hi.array() >= (box.lo - gap).array()).all();
+            if (!inside && touches && areas[i] > 0.01 * areas[main] &&
+                areas[i] < areas[main]) {
+                box.add(boxes[i].lo);
+                box.add(boxes[i].hi);
+                grown = true;
+            }
+        }
+    }
+    // Reaches the edge of the scanned area: furniture or a wall, not an
+    // object standing on the floor.
+    return (box.hi - box.lo).norm() < 1.1 * distance;
+}
+
+// Drops the floor and stray pieces. Vertices of triangles crossing the cut
+// height move up onto it, which leaves a flat rim.
+geometry::Mesh cut_object(const geometry::Mesh& mesh, const FloorPlane& floor,
+                          const ObjectBox& box, double cut) {
+    const std::size_t count = mesh.triangle_count();
+    const std::uint32_t* idx = mesh.indices();
+    std::vector<char> keep(count, 0);
+    for (std::size_t t = 0; t < count; ++t) {
+        bool above = false;
+        bool inside = true;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Vector3d p = vertex_at(mesh, idx[3 * t + k]);
+            const double h = floor.height(p);
+            above = above || h > cut;
+            inside = inside && h > -cut && (p.array() >= box.lo.array()).all() &&
+                     (p.array() <= box.hi.array()).all();
+        }
+        keep[t] = above && inside ? 1 : 0;
+    }
+    std::vector<double> areas;
+    const std::vector<int> labels = label_triangles(mesh, keep, areas);
+    const double main = areas.empty() ? 0.0 : *std::max_element(areas.begin(), areas.end());
+    geometry::Mesh out;
+    std::vector<std::int64_t> remap(mesh.vertex_count(), -1);
+    for (std::size_t t = 0; t < count; ++t) {
+        if (labels[t] < 0 || areas[sz(labels[t])] < 0.01 * main) {
+            continue;
+        }
+        std::uint32_t v[3];
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t i = idx[3 * t + k];
+            if (remap[i] < 0) {
+                remap[i] = static_cast<std::int64_t>(out.vertex_count());
+                geometry::MeshVertex vertex = mesh.vertices()[i];
+                const Vector3d p = vertex.position.cast<double>();
+                const double h = floor.height(p);
+                if (h < cut) {
+                    vertex.position = (p + floor.normal * (cut - h)).cast<float>();
+                }
+                out.add_vertex(vertex);
+            }
+            v[k] = static_cast<std::uint32_t>(remap[i]);
+        }
+        out.add_triangle(v[0], v[1], v[2]);
+    }
+    return out;
+}
+
+Result<geometry::Mesh, Error> polish(geometry::Mesh mesh, bool single_component,
+                                     const Vector3d& target) {
+    MeshCleanupConfig cleanup;
+    cleanup.components_enabled = single_component;
+    for (int i = 0; i < 3; ++i) {
+        cleanup.center[i] = target[i];
+    }
+    cleanup.holes_enabled = true;
+    cleanup.max_hole_boundary_edges = 128;
+    cleanup.smoothing_enabled = true;
+    cleanup.smoothing_iterations = 2;
+    auto cleaned = MeshCleanup::apply(cleanup, mesh);
+    if (!cleaned) {
+        return make_unexpected(cleaned.error());
+    }
+    if (mesh.triangle_count() == 0) {
+        return make_unexpected(Error{CoreError::Unsupported, -3});
+    }
+    return mesh;
+}
+
 bool usable(const PhotoFrame& f) {
     const double n = std::hypot(std::hypot(f.quat_wxyz[0], f.quat_wxyz[1]),
                                 std::hypot(f.quat_wxyz[2], f.quat_wxyz[3]));
@@ -933,12 +1426,111 @@ bool usable(const PhotoFrame& f) {
            std::isfinite(f.translation[0] + f.translation[1] + f.translation[2]);
 }
 
+// Object pass: every view gets its own crop around the object at (almost)
+// full photo resolution and a depth range that just spans it.
+Result<geometry::Mesh, Error> reconstruct_object(const Camera& cam,
+                                                 const std::vector<View>& views,
+                                                 const PhotoReconstructConfig& config,
+                                                 const geometry::Mesh& scene,
+                                                 const FloorPlane& floor, ObjectBox box,
+                                                 double scene_voxel, std::uint32_t threads,
+                                                 PhotoReconstructControl* control,
+                                                 double& voxel_out) {
+    // Down to the floor, and a margin for what the coarse pass missed.
+    const double drop = std::max(floor.height(box.lo), 0.0) + 2.0 * scene_voxel;
+    box.lo -= Vector3d(2.0 * scene_voxel, drop, 2.0 * scene_voxel);
+    box.hi += Vector3d::Constant(2.0 * scene_voxel);
+    const Vector3d center = 0.5 * (box.lo + box.hi);
+    const double radius = 0.5 * (box.hi - box.lo).norm();
+
+    struct Crop {
+        double x0, y0, x1, y1, near_m, far_m;
+    };
+    std::vector<Crop> crops;
+    std::vector<const View*> used;
+    double width = 0.0;
+    double height = 0.0;
+    double pixel = 0.0;  // object-space size of a photo pixel, mean
+    for (const View& v : views) {
+        Crop c{1e9, 1e9, -1e9, -1e9, 1e9, -1e9};
+        for (int k = 0; k < 8; ++k) {
+            const Vector3d corner((k & 1) != 0 ? box.hi.x() : box.lo.x(),
+                                  (k & 2) != 0 ? box.hi.y() : box.lo.y(),
+                                  (k & 4) != 0 ? box.hi.z() : box.lo.z());
+            const Vector3d p = v.r * corner + v.t;
+            const double z = std::max(p.z(), 0.05);
+            c.x0 = std::min(c.x0, p.x() / z * cam.fx + cam.cx);
+            c.x1 = std::max(c.x1, p.x() / z * cam.fx + cam.cx);
+            c.y0 = std::min(c.y0, p.y() / z * cam.fy + cam.cy);
+            c.y1 = std::max(c.y1, p.y() / z * cam.fy + cam.cy);
+            c.near_m = std::min(c.near_m, z);
+            c.far_m = std::max(c.far_m, z);
+        }
+        c.x0 = std::max(c.x0, 0.0);
+        c.y0 = std::max(c.y0, 0.0);
+        c.x1 = std::min(c.x1, cam.width - 1.0);
+        c.y1 = std::min(c.y1, cam.height - 1.0);
+        if (c.x1 - c.x0 < 32.0 || c.y1 - c.y0 < 32.0) {
+            continue;  // the object is out of this photo
+        }
+        width = std::max(width, c.x1 - c.x0);
+        height = std::max(height, c.y1 - c.y0);
+        pixel += (v.r * center + v.t).z() / cam.fx;
+        crops.push_back(c);
+        used.push_back(&v);
+    }
+    if (used.size() < kPhotoMinFrames) {
+        return make_unexpected(Error{CoreError::Unsupported, -4});
+    }
+    pixel /= static_cast<double>(used.size());
+
+    const double scale = std::min(
+        1.0, std::sqrt(static_cast<double>(std::max(config.object_pixels, 20000u)) /
+                       (width * height)));
+    Sweep sweep;
+    sweep.w = static_cast<int>(std::ceil(width * scale));
+    sweep.h = static_cast<int>(std::ceil(height * scale));
+    sweep.fx = cam.fx * scale;
+    sweep.fy = cam.fy * scale;
+    sweep.tolerance = 0.007;
+    sweep.box_sum(Plane(sz(sweep.w * sweep.h), 1.0f), sweep.window);
+    std::vector<DepthView> maps(used.size());
+    for (std::size_t i = 0; i < maps.size(); ++i) {
+        const double x0 = 0.5 * (crops[i].x0 + crops[i].x1) - 0.5 * width;
+        const double y0 = 0.5 * (crops[i].y0 + crops[i].y1) - 0.5 * height;
+        maps[i].view = used[i];
+        maps[i].cx = (cam.cx + 0.5 - x0) * scale - 0.5;
+        maps[i].cy = (cam.cy + 0.5 - y0) * scale - 0.5;
+        maps[i].near_m = std::max(crops[i].near_m * 0.98, 0.05);
+        maps[i].far_m = crops[i].far_m * 1.02;
+    }
+    FusionJob job;
+    job.target = center;
+    job.radius = radius;
+    // Two depth pixels per voxel, bounded so that huge objects still fit.
+    job.voxel = static_cast<float>(
+        std::clamp(std::max(2.0 * pixel / scale, radius / 160.0), 0.002, scene_voxel));
+    job.truncation = std::max(5.0f * job.voxel, 0.010f);
+    job.views = config.object_views;
+    job.fallback = &scene;
+    job.progress_from = 520;
+    job.progress_to = 980;
+    auto fused = sweep_and_fuse(cam, sweep, maps, job, threads, control);
+    if (!fused) {
+        return fused;
+    }
+    voxel_out = static_cast<double>(job.voxel);
+    const double cut = std::max(3.0 * floor.rms, 1.5 * voxel_out);
+    return polish(cut_object(fused.value(), floor, box, cut), false, center);
+}
+
 }  // namespace
 
 Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& photos,
                                                  const PhotoReconstructConfig& config,
                                                  PhotoReconstructStats* stats,
-                                                 PhotoReconstructControl* control) {
+                                                 PhotoReconstructControl* control,
+                                                 geometry::Mesh* scene) {
     const std::uint32_t threads = std::clamp<std::uint32_t>(config.threads, 1, 16);
     const auto cancelled = [&] { return control != nullptr && control->cancel.load(); };
     const auto progress = [&](int permille) {
@@ -998,11 +1590,6 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
     // 2. matching: every view against its nearest neighbours by the angle
     // between the lines of sight, loop closures included.
     const Vector3d target_prior = look_at_point(views);
-    const auto sight_angle = [&](const Vector3d& target, const View& a, const View& b) {
-        const Vector3d u = (a.center() - target).normalized();
-        const Vector3d v = (b.center() - target).normalized();
-        return std::acos(std::clamp(u.dot(v), -1.0, 1.0));
-    };
     std::vector<std::pair<int, int>> pairs;
     for (std::size_t i = 0; i < count; ++i) {
         std::vector<std::pair<double, int>> near;
@@ -1159,6 +1746,7 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
         return make_unexpected(Error{CoreError::Unsupported, -1});
     }
 
+    // Scene pass: whole photos, coarse.
     Sweep sweep;
     const double scale =
         std::min(1.0, static_cast<double>(std::max(config.depth_width, 160u)) /
@@ -1167,129 +1755,59 @@ Result<geometry::Mesh, Error> reconstruct_photos(const std::vector<PhotoFrame>& 
     sweep.h = static_cast<int>(std::lround(cam.height * scale));
     sweep.fx = cam.fx * scale;
     sweep.fy = cam.fy * scale;
-    sweep.cx = (cam.cx + 0.5) * scale - 0.5;
-    sweep.cy = (cam.cy + 0.5) * scale - 0.5;
-    sweep.near_m = distance * 0.55;
-    sweep.far_m = distance * 1.95;
     sweep.box_sum(Plane(sz(sweep.w * sweep.h), 1.0f), sweep.window);
-
     std::vector<DepthView> maps(solid_views.size());
-    parallel_for(maps.size(), threads, [&](std::size_t i) {
+    for (std::size_t i = 0; i < maps.size(); ++i) {
         maps[i].view = &solid_views[i];
-        maps[i].gray = undistorted_gray(*solid_views[i].photo, cam, sweep);
-    });
-    std::vector<std::size_t> refs;
-    const std::size_t ref_count =
-        std::min<std::size_t>(maps.size(), std::max(config.max_depth_views, 4u));
-    for (std::size_t i = 0; i < ref_count; ++i) {
-        refs.push_back(i * (maps.size() - 1) / (ref_count - 1));
+        maps[i].cx = (cam.cx + 0.5) * scale - 0.5;
+        maps[i].cy = (cam.cy + 0.5) * scale - 0.5;
+        maps[i].near_m = distance * 0.55;
+        maps[i].far_m = distance * 1.95;
     }
-    std::atomic<int> swept{0};
-    parallel_for(refs.size(), threads, [&](std::size_t q) {
-        if (cancelled()) {
-            return;
-        }
-        DepthView& ref = maps[refs[q]];
-        // Four sources near 9 degrees of parallax, not next to each other.
-        std::vector<std::pair<double, std::size_t>> order;
-        for (std::size_t i = 0; i < maps.size(); ++i) {
-            const double a = sight_angle(target, *ref.view, *maps[i].view);
-            if (i != refs[q] && a > 0.05 && a < 0.6) {
-                order.emplace_back(std::fabs(a - 0.157), i);
+    FusionJob job;
+    job.target = target;
+    job.radius = distance * 0.6;
+    job.voxel = config.voxel_size > 0.0f
+                    ? config.voxel_size
+                    : std::clamp(static_cast<float>(distance * 0.0065), 0.002f, 0.016f);
+    job.truncation = 5.0f * job.voxel;
+    job.views = config.max_depth_views;
+    job.progress_from = 310;
+    job.progress_to = config.isolate_object ? 510 : 980;
+    auto coarse = sweep_and_fuse(cam, sweep, maps, job, threads, control);
+    if (!coarse) {
+        return coarse;
+    }
+    auto whole = polish(std::move(coarse.value()), true, target);
+    if (!whole) {
+        return whole;
+    }
+    if (scene != nullptr) {
+        *scene = whole.value();
+    }
+    local.voxel_m = static_cast<double>(job.voxel);
+    if (config.isolate_object) {
+        FloorPlane floor;
+        ObjectBox box;
+        const double voxel = static_cast<double>(job.voxel);
+        if (find_floor(whole.value(), voxel, floor) &&
+            find_object(whole.value(), floor, target, distance, voxel, box)) {
+            local.floor_rms_m = floor.rms;
+            auto object = reconstruct_object(cam, solid_views, config, whole.value(), floor, box,
+                                             voxel, threads, control, local.voxel_m);
+            if (object) {
+                local.object_isolated = true;
+                whole = std::move(object);
+            } else if (object.error().code == CoreError::Cancelled) {
+                return object;
             }
         }
-        std::sort(order.begin(), order.end());
-        std::vector<const DepthView*> sources;
-        for (const auto& [score, i] : order) {
-            bool apart = true;
-            for (const DepthView* s : sources) {
-                apart = apart && sight_angle(target, *s->view, *maps[i].view) > 0.05;
-            }
-            if (apart) {
-                sources.push_back(&maps[i]);
-            }
-            if (sources.size() == 4) {
-                break;
-            }
-        }
-        sweep.run(ref, sources);
-        progress(310 + 600 * ++swept / static_cast<int>(refs.size()));
-    });
-    if (cancelled()) {
-        return cancel_error();
     }
-    parallel_for(refs.size(), threads, [&](std::size_t q) {
-        std::vector<std::pair<double, std::size_t>> order;
-        for (const std::size_t i : refs) {
-            if (i != refs[q]) {
-                order.emplace_back(
-                    sight_angle(target, *maps[refs[q]].view, *maps[i].view), i);
-            }
-        }
-        std::sort(order.begin(), order.end());
-        std::vector<const DepthView*> others;
-        for (std::size_t i = 0; i < std::min<std::size_t>(order.size(), 8); ++i) {
-            others.push_back(&maps[order[i].second]);
-        }
-        sweep.cross_check(maps[refs[q]], others);
-    });
-    progress(930);
-
-    // 5. fusion around the look-at point.
-    const float voxel = config.voxel_size > 0.0f
-                            ? config.voxel_size
-                            : std::clamp(static_cast<float>(distance * 0.0065), 0.002f, 0.016f);
-    TsdfVolume volume(TsdfConfig{voxel, 5.0f * voxel});
-    VolumeClip clip;
-    clip.enabled = true;
-    clip.radius = distance * 0.6;
-    for (int i = 0; i < 3; ++i) {
-        clip.center[i] = target[i];
-    }
-    for (const std::size_t i : refs) {
-        if (cancelled()) {
-            return cancel_error();
-        }
-        geometry::DepthFrameHeader header;
-        header.width = static_cast<std::uint32_t>(sweep.w);
-        header.height = static_cast<std::uint32_t>(sweep.h);
-        header.intrinsics = geometry::Intrinsics{sweep.fx, sweep.fy, sweep.cx + 0.5,
-                                                 sweep.cy + 0.5, header.width, header.height};
-        header.camera_pose.rotation = Eigen::Quaterniond(Matrix3d(maps[i].view->r.transpose()));
-        header.camera_pose.translation = maps[i].view->center();
-        auto done = volume.integrate(maps[i].filtered.data(), maps[i].filtered.size(), header,
-                                     clip);
-        if (!done) {
-            return make_unexpected(done.error());
-        }
-    }
-    progress(970);
-    if (volume.block_count() == 0) {
-        return make_unexpected(Error{CoreError::Unsupported, -2});
-    }
-    auto extracted = SurfaceExtractor::extract(volume, SurfaceExtractorConfig{2});
-    if (!extracted) {
-        return extracted;
-    }
-    geometry::Mesh mesh = std::move(extracted.value());
-    MeshCleanupConfig cleanup;
-    cleanup.components_enabled = true;
-    for (int i = 0; i < 3; ++i) {
-        cleanup.center[i] = target[i];
-    }
-    cleanup.holes_enabled = true;
-    cleanup.max_hole_boundary_edges = 128;
-    cleanup.smoothing_enabled = true;
-    cleanup.smoothing_iterations = 2;
-    auto cleaned = MeshCleanup::apply(cleanup, mesh);
-    if (!cleaned) {
-        return make_unexpected(cleaned.error());
-    }
-    if (mesh.triangle_count() == 0) {
-        return make_unexpected(Error{CoreError::Unsupported, -3});
+    if (stats != nullptr) {
+        *stats = local;
     }
     progress(1000);
-    return mesh;
+    return whole;
 }
 
 }  // namespace capture

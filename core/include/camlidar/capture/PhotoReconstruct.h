@@ -14,7 +14,10 @@
 //      term. Weak pose priors keep the ARCore world frame and metric scale;
 //   4. plane-sweep depth (NCC cost, semi-global smoothing) per reference
 //      view, cross-checked between views;
-//   5. TsdfVolume fusion, SurfaceExtractor, MeshCleanup.
+//   5. TsdfVolume fusion, SurfaceExtractor, MeshCleanup: the coarse scene;
+//   6. the floor plane and the object standing on it are located in the
+//      scene, steps 4-5 repeat on full-resolution crops around the object
+//      with a finer voxel, and everything at floor level is cut away.
 //
 // Own code on Eigen only (LICENSES.md: OpenMVS is AGPL and cannot ship).
 // Deterministic for a fixed thread count and input. Takes tens of seconds:
@@ -47,9 +50,12 @@ struct PhotoFrame {
 
 struct PhotoReconstructConfig {
     std::uint32_t max_frames = 100;     // evenly thinned above this
-    std::uint32_t max_depth_views = 30; // reference views for plane sweep
-    std::uint32_t depth_width = 480;    // depth map long side, pixels
-    std::uint32_t threads = 4;          // ~50 MB of scratch per thread
+    std::uint32_t max_depth_views = 24;  // reference views, scene pass
+    std::uint32_t depth_width = 400;     // scene depth map long side, pixels
+    bool isolate_object = true;          // step 6
+    std::uint32_t object_views = 36;     // reference views, object pass
+    std::uint32_t object_pixels = 160000;  // crop area limit per view
+    std::uint32_t threads = 4;           // ~55 MB of scratch per thread
     float voxel_size = 0.0f;            // meters; 0 = from the distance
 };
 
@@ -60,6 +66,9 @@ struct PhotoReconstructStats {
     double focal_prior = 0.0;
     double focal_refined = 0.0;
     double mean_center_shift_m = 0.0;  // refined vs prior camera centers
+    bool object_isolated = false;      // step 6 succeeded
+    double floor_rms_m = 0.0;
+    double voxel_m = 0.0;              // of the returned mesh
 };
 
 // Shared with the UI thread while reconstruct_photos runs.
@@ -73,9 +82,14 @@ inline constexpr std::uint32_t kPhotoMinFrames = 12;
 // InvalidArgument: fewer than kPhotoMinFrames usable frames or malformed
 // input. Unsupported: the photos do not match each other well enough (too
 // little texture, blur, moved object). Cancelled: control->cancel.
+//
+// Returns the object without the floor when it could be isolated, the whole
+// scene otherwise (stats->object_isolated tells which). `scene` receives the
+// whole scene in both cases.
 [[nodiscard]] Result<geometry::Mesh, Error> reconstruct_photos(
     const std::vector<PhotoFrame>& photos, const PhotoReconstructConfig& config,
-    PhotoReconstructStats* stats = nullptr, PhotoReconstructControl* control = nullptr);
+    PhotoReconstructStats* stats = nullptr, PhotoReconstructControl* control = nullptr,
+    geometry::Mesh* scene = nullptr);
 
 }  // namespace capture
 }  // namespace camlidar
