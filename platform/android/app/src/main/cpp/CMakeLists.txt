@@ -43,6 +43,8 @@ add_library(camlidar_jni SHARED
     ${CAMLIDAR_CORE_DIR}/src/TurntableStage.cpp
     # P1: .cmlscan v1 keyframe-RGB track (device writer).
     ${CAMLIDAR_CORE_DIR}/src/KeyframeTrack.cpp
+    # Mesh from keyframe photos, computed on the phone.
+    ${CAMLIDAR_CORE_DIR}/src/PhotoReconstruct.cpp
     ${CAMLIDAR_CORE_DIR}/src/MemoryBudget.cpp
     ${CAMLIDAR_CORE_DIR}/src/CheckpointStore.cpp
     ${CAMLIDAR_CORE_DIR}/src/PipelineRunner.cpp
@@ -64,7 +66,7 @@ target_include_directories(camlidar_jni
 
 # App version string for cmlscan.json (kept in sync with build.gradle.kts
 # versionName by CI release workflow; update both on a version bump).
-target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.32")
+target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.33")
 
 find_library(log-lib log)
 target_link_libraries(camlidar_jni PRIVATE ${log-lib} android ed25519)

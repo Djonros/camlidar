@@ -131,7 +131,8 @@ class ScanRenderer(
     // frozen, RGB frames would be duplicates).
     // GL thread writes the decision; the writer thread consumes the
     // encoded payload through the queue.
-    @Volatile private var keyframeTrackEnabled = false
+    // On by default: the photos feed the on-phone photo mesh and .cmlscan.
+    @Volatile private var keyframeTrackEnabled = true
     private var lastKeyframePose = DoubleArray(0)
     private var keyframeStreamIndex = 0
     private var keyframeDroppedByQueue = 0

@@ -496,16 +496,16 @@ class Studio:
                       {m["name"] for m in recs}]
         share = len(registered) / len(priors) if priors else 0.0
         model_by_name = {r["name"]: r for r in recs}
-        angle_sum = angle_n = 0.0
-        p_centers, m_centers = [], []
-        for r in registered:
-            m = model_by_name[r["name"]]
-            angle_sum += _axis_angle_deg(r, m)
-            angle_n += 1
-            p_centers.append((r["tx"], r["ty"], r["tz"]))
-            m_centers.append((m["tx"], m["ty"], m["tz"]))
-        mean_angle = angle_sum / angle_n if angle_n else 0.0
-        scale = _umeyama_scale(p_centers, m_centers) if p_centers else 1.0
+        # The two reconstructions live in different world frames: compare the
+        # angle between neighbouring views, not the axes themselves.
+        angles = [
+            abs(_axis_angle_deg(a, b) - _axis_angle_deg(
+                model_by_name[a["name"]], model_by_name[b["name"]]))
+            for a, b in zip(registered, registered[1:])]
+        mean_angle = sum(angles) / len(angles) if angles else 0.0
+        scale = _spread_ratio([_camera_center(r) for r in registered],
+                              [_camera_center(model_by_name[r["name"]])
+                               for r in registered])
         self.metrics.update({
             "keyframes_total": len(priors),
             "keyframes_registered": len(recs),
@@ -614,6 +614,11 @@ class Studio:
             "--input-file", str(self.mvs / "scene_dense.mvs"),
             "--mesh-file", str(mesh),
             "--export-type", "obj,glb",
+            # Seam leveling of OpenMVS 2.4.0 turned a good part of the atlas
+            # black/blue on a real scan (2026-12-30); exposure is stable
+            # within one scan, so the raw patches look right without it.
+            "--global-seam-leveling", "0",
+            "--local-seam-leveling", "0",
             "--output-file", str(self.mvs / "scene_textured.mvs"),
             "--max-threads", str(physical_cores()),
         ])
@@ -653,6 +658,36 @@ class Studio:
         (self.result / "report.md").write_text(report, encoding="utf-8")
         self._render_previews(ply)
 
+    def _to_metric(self, vertices):
+        """SfM units -> meters, Y up, by fitting the camera centers to the
+        phone poses. The model stays as is when there are no priors."""
+        import numpy as np
+        model = getattr(self, "model", None)
+        prior_txt = self.dataset / "poses_prior.txt" if self.priors_used \
+            else None
+        if model is None or prior_txt is None or not prior_txt.is_file() \
+                or not (model / "images.txt").is_file():
+            self.note("no phone poses: the model has no real-world scale")
+            return vertices
+        sfm = {r["name"]: _camera_center(r)
+               for r in _parse_images_txt(model / "images.txt")}
+        pairs = [(sfm[r["name"]], _camera_center(r))
+                 for r in _parse_images_txt(prior_txt) if r["name"] in sfm]
+        fit = _fit_similarity([p[0] for p in pairs], [p[1] for p in pairs])
+        if fit is None:
+            self.note("phone poses are unusable: the model has no "
+                      "real-world scale")
+            return vertices
+        scale, rot, shift, error = fit
+        out = scale * vertices @ rot.T + shift
+        size = out.max(axis=0) - out.min(axis=0)
+        self.metrics["metric_scale"] = scale
+        self.metrics["metric_error_mm"] = error * 1000.0
+        self.metrics["size_cm"] = [round(float(v) * 100.0, 1) for v in size]
+        self.log(f"metric scale: x{scale:.4f}, phone pose error "
+                 f"{error * 1000.0:.0f} mm")
+        return out
+
     def _convert_textured_ply(self) -> None:
         """textured PLY (per-face texcoords + atlas PNG) -> OBJ + MTL +
         embedded GLB. Requires trimesh+numpy+Pillow (logged if absent)."""
@@ -679,6 +714,7 @@ class Studio:
         body = body.lstrip(b"\r\n")
         vertices = np.frombuffer(
             body[: n_v * 12], dtype="<f4").reshape(n_v, 3).astype(np.float64)
+        vertices = self._to_metric(vertices)
         offset = n_v * 12
         face_dtype = np.dtype([
             ("count", "u1"),
@@ -698,7 +734,8 @@ class Studio:
         for x, y, z in vertices:
             obj_lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
         for u, v in uv_unique:
-            obj_lines.append(f"vt {u:.6f} {1.0 - v:.6f}")  # OBJ flips V
+            # OpenMVS writes V bottom-up already, same as OBJ and trimesh.
+            obj_lines.append(f"vt {u:.6f} {v:.6f}")
         for face_i, tri in enumerate(idx):
             corners = inverse[face_i * 3: face_i * 3 + 3]
             obj_lines.append("f " + " ".join(
@@ -713,9 +750,11 @@ class Studio:
         try:
             import trimesh
             from PIL import Image as _Image
+            # Texcoords are per corner and GLB wants them per vertex: give
+            # every corner its own vertex, or the UVs are dropped.
             mesh = trimesh.Trimesh(
-                vertices=vertices,
-                faces=idx.astype(np.int64),
+                vertices=vertices[idx.reshape(-1)],
+                faces=np.arange(n_f * 3).reshape(-1, 3),
                 process=False)
             atlas_img = _Image.open(atlas)
             mesh.visual = trimesh.visual.TextureVisuals(
@@ -757,11 +796,18 @@ class Studio:
                 f"- Репроекция (axis proxy): "
                 f"{m.get('reprojection_px', 0):.3f} px (deg)",
                 f"- Масштаб SfM↔priors (Sim(3) Umeyama): "
-                f"{m.get('sfm_scale_vs_priors', 1):.5f} "
-                f"({abs(m.get('sfm_scale_vs_priors', 1) - 1) * 100:.2f}%)",
+                f"{m.get('sfm_scale_vs_priors', 1):.5f}",
             ]
         else:
             lines.append("- Приоры не использовались (sfm-пайплайн).")
+        if "size_cm" in m:
+            x, y, z = m["size_cm"]
+            lines += [
+                "", "## Реальный размер", "",
+                f"- Габарит всей сцены вместе с фоном: {x} x {z} см, "
+                f"высота {y} см (OBJ и GLB в метрах, ось Y вверх)",
+                f"- Расхождение поз телефона: {m['metric_error_mm']:.0f} мм",
+            ]
         if self.fallbacks:
             lines += ["", "## Фолбэки", ""]
             seen = set()
@@ -873,14 +919,56 @@ def _axis_angle_deg(a: dict, b: dict) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
 
 
-def _umeyama_scale(src, dst) -> float:
-    n = len(src)
-    sc = [sum(v[k] for v in src) / n for k in range(3)]
-    dc = [sum(v[k] for v in dst) / n for k in range(3)]
-    num = sum(sum((d[k] - dc[k]) * (s[k] - sc[k]) for k in range(3))
-              for s, d in zip(src, dst))
-    den = sum(sum((s[k] - sc[k]) ** 2 for k in range(3)) for s in src)
-    return num / den if den > 1e-18 else 1.0
+def _camera_center(r: dict) -> tuple[float, float, float]:
+    """C = -R^T t of a world->camera record."""
+    qw, qx, qy, qz = r["qw"], r["qx"], r["qy"], r["qz"]
+    n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    w, x, y, z = qw / n, -qx / n, -qy / n, -qz / n  # inverse rotation
+    v = (-r["tx"], -r["ty"], -r["tz"])
+    c = (y * v[2] - z * v[1], z * v[0] - x * v[2], x * v[1] - y * v[0])
+    return (v[0] + 2 * (w * c[0] + y * c[2] - z * c[1]),
+            v[1] + 2 * (w * c[1] + z * c[0] - x * c[2]),
+            v[2] + 2 * (w * c[2] + x * c[1] - y * c[0]))
+
+
+def _spread_ratio(src, dst) -> float:
+    """Scale between two point sets in different frames: RMS spread ratio."""
+    def spread(points):
+        n = len(points)
+        mean = [sum(p[k] for p in points) / n for k in range(3)]
+        return sum((p[k] - mean[k]) ** 2 for p in points for k in range(3))
+
+    if len(src) < 2 or spread(src) < 1e-18:
+        return 1.0
+    return math.sqrt(spread(dst) / spread(src))
+
+
+def _fit_similarity(src, dst):
+    """dst ~ s * R * src + t (Umeyama) with one outlier-trimming pass.
+    Returns (s, R, t, median error) or None for degenerate input."""
+    import numpy as np
+    a_all = np.asarray(src, dtype=np.float64)
+    b_all = np.asarray(dst, dtype=np.float64)
+    if len(a_all) < 4:
+        return None
+    keep = np.ones(len(a_all), dtype=bool)
+    for _ in range(2):
+        a, b = a_all[keep], b_all[keep]
+        ca, cb = a.mean(axis=0), b.mean(axis=0)
+        var = ((a - ca) ** 2).sum()
+        u, d, vt = np.linalg.svd((b - cb).T @ (a - ca))
+        # Centers on one line leave the rotation undefined.
+        if var < 1e-12 or d[1] < 1e-6 * d[0]:
+            return None
+        sign = np.array([1.0, 1.0, np.sign(np.linalg.det(u @ vt))])
+        rot = (u * sign) @ vt
+        scale = float((d * sign).sum() / var)
+        shift = cb - scale * rot @ ca
+        err = np.linalg.norm(scale * a_all @ rot.T + shift - b_all, axis=1)
+        keep = err <= max(3.0 * float(np.median(err)), 1e-9)
+        if keep.sum() < 4:
+            break
+    return scale, rot, shift, float(np.median(err))
 
 
 def _mesh_stats(ply: Path) -> dict:

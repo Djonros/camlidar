@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "camlidar/capture/FrameCodec.h"
 #include "camlidar/capture/KeyframeTrack.h"
 #include "camlidar/capture/MeshEdit.h"
+#include "camlidar/capture/PhotoReconstruct.h"
 #include "camlidar/capture/ScanProfile.h"
 #include "camlidar/capture/TurntableStage.h"
 #include "camlidar/export/ObjWriter.h"
@@ -153,6 +155,36 @@ void reset_mesh_edit_locked() {
     g_edited_indices.clear();
 }
 
+// Mesh built from the keyframe photos (scanPhotoRun). While present it is
+// what the viewer shows and scanExport writes; new depth frames, a replay or
+// a reset drop it. Guarded by g_fusion_mutex.
+std::optional<camlidar::geometry::Mesh> g_photo_mesh;
+std::uint64_t g_scan_generation = 0;  // bumped by scanStart / scanReset
+
+// Photo job: frames are staged by one worker thread, then scanPhotoRun
+// blocks that thread. Only the control block is touched concurrently.
+std::vector<camlidar::capture::PhotoFrame> g_photo_frames;
+camlidar::capture::PhotoReconstructControl g_photo_control;
+camlidar::capture::PhotoReconstructStats g_photo_stats;
+std::atomic<bool> g_photo_busy{false};
+
+void drop_photo_mesh_locked() {
+    if (g_photo_mesh.has_value()) {
+        g_photo_mesh.reset();
+        ++g_mesh_edit_version;
+        g_edited_valid = false;
+    }
+}
+
+// Mesh for the viewer and the exporters. Callers hold g_fusion_mutex and
+// checked g_fusion.
+camlidar::Result<camlidar::geometry::Mesh, camlidar::Error> current_mesh_locked() {
+    if (g_photo_mesh.has_value()) {
+        return camlidar::geometry::Mesh(*g_photo_mesh);
+    }
+    return g_fusion->build_mesh();
+}
+
 // Revision the edited cache is keyed on: fusion frame counter plus the
 // edit config version; a single compare covers scan progress and edits.
 std::uint64_t edited_revision_locked() {
@@ -173,7 +205,7 @@ camlidar::Error refresh_edited_cache_locked() {
     if (g_edited_valid && key == g_edited_key) {
         return camlidar::Error{};
     }
-    auto built = g_fusion->build_mesh();
+    auto built = current_mesh_locked();
     if (!built) {
         return built.error();
     }
@@ -434,6 +466,7 @@ jint rebuild_session_locked() {
     g_turntable = neu_turntable;
     delete g_fusion;
     g_fusion = neu;
+    drop_photo_mesh_locked();
     for (const auto& frame : g_frames) {
         // Replay through the depth filter and turntable exactly like live
         // capture.
@@ -495,6 +528,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanStart(JNIEnv* /*env*/, jobject /*thiz*/
     const camlidar::capture::FusionOptions options = g_options;
     clear_stored_frames();
     clear_keyframe_track_locked();
+    ++g_scan_generation;
+    drop_photo_mesh_locked();
     reset_mesh_edit_locked();
     if (g_filter != nullptr) {
         delete g_filter;
@@ -566,6 +601,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanReset(JNIEnv* /*env*/, jobject /*thiz*/
     g_object_seed.reset();
     g_max_cloud_points = 0;
     g_last_error = 0;
+    ++g_scan_generation;
+    g_photo_control.cancel.store(true);
+    drop_photo_mesh_locked();
     clear_stored_frames();
     clear_keyframe_track_locked();
 }
@@ -605,6 +643,8 @@ Java_ru_camlidar_app_CamlidarCapture_scanAddFrame(JNIEnv* env, jobject /*thiz*/,
             }
         }
     }
+
+    drop_photo_mesh_locked();  // the scan goes on, the photo mesh is stale
 
     // Budget cap: stop integrating before the volume outgrows the memory
     // budget; the caller surfaces OutOfMemory through the status line.
@@ -879,7 +919,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanExport(JNIEnv* env, jobject /*thiz*/,
         env->GetByteArrayRegion(path_bytes, 0, size, reinterpret_cast<jbyte*>(path.data()));
     }
 
-    auto built = g_fusion->build_mesh();
+    auto built = current_mesh_locked();
     if (!built) {
         return error_code(built.error());
     }
@@ -1239,6 +1279,9 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
         env->GetByteArrayRegion(path_bytes, 0, size,
                                 reinterpret_cast<jbyte*>(path.data()));
     }
+    // Raw depth frames travel along (depth/, spec 4b), so both mutexes are
+    // held in the usual order.
+    std::lock_guard<std::mutex> fusion_lock(g_fusion_mutex);
     std::lock_guard<std::mutex> lock(g_keyframe_mutex);
     if (g_keyframe_track == nullptr || g_keyframe_track->size() < 2) {
         return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 2});
@@ -1249,9 +1292,14 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
 #else
     const std::string app_version = "dev";
 #endif
-    const std::string json = g_keyframe_track->build_archive_json(
+    std::string json = g_keyframe_track->build_archive_json(
         "android", app_version, g_keyframe_max_long_side,
         camlidar::capture::kKeyframeDefaultQuality);
+    const std::string frames_key = ",\"frames\":[";
+    const std::size_t frames_at = json.find(frames_key);
+    if (frames_at != std::string::npos) {
+        json.insert(frames_at, ",\"depth_frames\":" + std::to_string(g_frames.size()));
+    }
 
     FILE* f = std::fopen(path.data(), "wb");
     if (f == nullptr) {
@@ -1325,9 +1373,15 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
         emit(name, bytes.data(), bytes.size());
     }
 
-    const std::uint32_t cd_offset = running;
+    for (std::size_t i = 0; i < g_frames.size(); ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "depth/%06zu.cdf3", i);
+        emit(name, g_frames[i].data(), g_frames[i].size());
+    }
+
     const std::uint32_t count =
-        static_cast<std::uint32_t>(entries.size()) + 1;
+        static_cast<std::uint32_t>(entries.size() + g_frames.size()) + 1;
+    const std::uint32_t cd_offset = running;
     std::fwrite(cd.data(), 1, cd.size(), f);
     running += static_cast<std::uint32_t>(cd.size());
     eocd.insert(eocd.end(), {0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0});
@@ -1349,6 +1403,152 @@ Java_ru_camlidar_app_CamlidarCapture_scanKeyframeExport(JNIEnv* env,
         return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 4});
     }
     return ok();
+}
+
+// ---- mesh from keyframe photos (docs/scan-quality.md section 8) ------------
+
+// Starts staging: drops frames of an earlier job. Returns the number of
+// keyframes, or -1 while another job runs.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoBegin(JNIEnv* /*env*/, jobject /*thiz*/) {
+    bool expected = false;
+    if (!g_photo_busy.compare_exchange_strong(expected, true)) {
+        return -1;
+    }
+    g_photo_frames.clear();
+    g_photo_control.permille.store(0);
+    g_photo_control.cancel.store(false);
+    std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+    return g_keyframe_track != nullptr ? static_cast<jint>(g_keyframe_track->size()) : 0;
+}
+
+// Stages keyframe [index]: keeps its pose and intrinsics, returns the JPEG
+// for the platform decoder. scanPhotoSetGray must follow.
+JNIEXPORT jbyteArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoLoad(JNIEnv* env, jobject /*thiz*/, jint index) {
+    camlidar::capture::KeyframeRecord record;
+    {
+        std::lock_guard<std::mutex> lock(g_keyframe_mutex);
+        if (g_keyframe_track == nullptr || index < 0) {
+            return nullptr;
+        }
+        record = g_keyframe_track->record_at(static_cast<std::size_t>(index));
+    }
+    if (record.jpeg.empty()) {
+        return nullptr;
+    }
+    camlidar::capture::PhotoFrame frame;
+    frame.width = record.width;
+    frame.height = record.height;
+    frame.fx = record.fx;
+    frame.fy = record.fy;
+    frame.cx = record.cx;
+    frame.cy = record.cy;
+    std::copy(std::begin(record.quat_wxyz), std::end(record.quat_wxyz), frame.quat_wxyz);
+    std::copy(std::begin(record.translation), std::end(record.translation), frame.translation);
+    g_photo_frames.push_back(std::move(frame));
+    const jsize size = static_cast<jsize>(record.jpeg.size());
+    jbyteArray out = env->NewByteArray(size);
+    if (out != nullptr) {
+        env->SetByteArrayRegion(out, 0, size,
+                                reinterpret_cast<const jbyte*>(record.jpeg.data()));
+    }
+    return out;
+}
+
+// Grayscale pixels of the last staged keyframe, possibly downscaled: the
+// intrinsics are scaled to the given size.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoSetGray(JNIEnv* env, jobject /*thiz*/,
+                                                      jbyteArray gray, jint width,
+                                                      jint height) {
+    if (g_photo_frames.empty() || gray == nullptr || width <= 0 || height <= 0 ||
+        static_cast<jlong>(env->GetArrayLength(gray)) <
+            static_cast<jlong>(width) * height) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 10});
+    }
+    camlidar::capture::PhotoFrame& frame = g_photo_frames.back();
+    const double sx = static_cast<double>(width) / frame.width;
+    const double sy = static_cast<double>(height) / frame.height;
+    frame.fx *= sx;
+    frame.cx *= sx;
+    frame.fy *= sy;
+    frame.cy *= sy;
+    frame.width = static_cast<std::uint32_t>(width);
+    frame.height = static_cast<std::uint32_t>(height);
+    frame.gray.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    env->GetByteArrayRegion(gray, 0, static_cast<jsize>(frame.gray.size()),
+                            reinterpret_cast<jbyte*>(frame.gray.data()));
+    return ok();
+}
+
+// Runs the reconstruction on the calling worker thread (tens of seconds).
+// On success the result replaces the depth mesh in the viewer and exports.
+// Always ends the job started by scanPhotoBegin.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoRun(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                  jint threads) {
+    if (!g_photo_busy.load()) {
+        return error_code(camlidar::Error{camlidar::CoreError::InvalidArgument, 11});
+    }
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fusion_mutex);
+        generation = g_scan_generation;
+    }
+    camlidar::capture::PhotoReconstructConfig config;
+    config.threads = static_cast<std::uint32_t>(std::clamp<jint>(threads, 1, 6));
+    camlidar::capture::PhotoReconstructStats stats;
+    auto mesh = camlidar::capture::reconstruct_photos(g_photo_frames, config, &stats,
+                                                      &g_photo_control);
+    std::vector<camlidar::capture::PhotoFrame>().swap(g_photo_frames);
+    jint rc = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fusion_mutex);
+        g_photo_stats = stats;
+        if (!mesh) {
+            rc = error_code(mesh.error());
+        } else if (generation != g_scan_generation || g_fusion == nullptr) {
+            rc = error_code(camlidar::Error{camlidar::CoreError::Cancelled, 7});
+        } else {
+            g_photo_mesh = std::move(mesh.value());
+            ++g_mesh_edit_version;
+            g_edited_valid = false;
+            rc = ok();
+        }
+    }
+    g_photo_busy.store(false);
+    return rc;
+}
+
+// 0..1000 while scanPhotoRun works.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoProgress(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return g_photo_control.permille.load();
+}
+
+JNIEXPORT void JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoCancel(JNIEnv* /*env*/, jobject /*thiz*/) {
+    g_photo_control.cancel.store(true);
+}
+
+// [frames used, tracks, reprojection error px * 100, prior focal, refined
+// focal] of the last job.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanPhotoStats(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    const jlong stats[5] = {
+        static_cast<jlong>(g_photo_stats.frames_used),
+        static_cast<jlong>(g_photo_stats.tracks),
+        static_cast<jlong>(std::lround(g_photo_stats.reprojection_px * 100.0)),
+        static_cast<jlong>(std::lround(g_photo_stats.focal_prior)),
+        static_cast<jlong>(std::lround(g_photo_stats.focal_refined)),
+    };
+    jlongArray out = env->NewLongArray(5);
+    if (out != nullptr) {
+        env->SetLongArrayRegion(out, 0, 5, stats);
+    }
+    return out;
 }
 
 }  // extern "C"

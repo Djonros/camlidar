@@ -46,6 +46,7 @@ FORMAT_VERSION = 0          # minimum supported archive version
 FORMAT_VERSION_V1 = 1       # adds the keyframe track (docs §4a)
 IMAGE_DIR = "images"
 TRACK_DIR = "track"
+DEPTH_DIR = "depth"         # raw CDF3 depth frames (docs §4b), not exported
 META_NAME = "cmlscan.json"
 CAMERA_ID = 1
 KNOWN_EXTENSIONS = {"png", "jpeg", "jpg"}
@@ -165,14 +166,17 @@ def load_archive(scan_path: Path) -> tuple[dict, dict[str, bytes]]:
             if info.filename == META_NAME:
                 continue
             prefix = pure.parts[0] if len(pure.parts) > 1 else ""
-            _require(prefix in (IMAGE_DIR, TRACK_DIR),
-                     f"unexpected entry outside {IMAGE_DIR}/ and {TRACK_DIR}/: "
+            _require(prefix in (IMAGE_DIR, TRACK_DIR, DEPTH_DIR),
+                     f"unexpected entry outside {IMAGE_DIR}/, {TRACK_DIR}/ "
+                     f"and {DEPTH_DIR}/: "
                      f"{info.filename!r}")
             _require(len(pure.parts) == 2,
                      f"unexpected nested entry: {info.filename!r}")
             _require(info.filename not in names,
                      f"duplicate archive entry: {info.filename!r}")
             names.add(info.filename)
+            if prefix == DEPTH_DIR:
+                continue  # diagnostics only: COLMAP has no use for them
             data = zf.read(info.filename)
             _require(len(data) > 0, f"empty archive entry: {info.filename!r}")
             payloads[info.filename] = data

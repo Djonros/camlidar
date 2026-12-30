@@ -184,4 +184,26 @@ object CamlidarCapture {
      * the archive holds both. Returns a CoreError code.
      */
     external fun scanKeyframeExport(pathBytes: ByteArray): Int
+
+    // ---- mesh from keyframe photos, see PhotoMesher ----
+
+    /** Starts a job; keyframe count, or -1 while another job runs. */
+    external fun scanPhotoBegin(): Int
+
+    /** Stages keyframe [index] and returns its JPEG for decoding. */
+    external fun scanPhotoLoad(index: Int): ByteArray?
+
+    /** Grayscale pixels of the keyframe staged last. */
+    external fun scanPhotoSetGray(gray: ByteArray, width: Int, height: Int): Int
+
+    /** Blocking reconstruction; always ends the job. CoreError code. */
+    external fun scanPhotoRun(threads: Int): Int
+
+    /** 0..1000 while [scanPhotoRun] works. */
+    external fun scanPhotoProgress(): Int
+
+    external fun scanPhotoCancel()
+
+    /** [frames used, tracks, reprojection px * 100, prior f, refined f]. */
+    external fun scanPhotoStats(): LongArray?
 }
