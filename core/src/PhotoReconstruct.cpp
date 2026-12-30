@@ -1913,8 +1913,14 @@ void paint(geometry::Mesh& mesh, const std::vector<View>& views, const Camera& c
 // Turns the mesh around `pivot` so that the floor is exactly level: ARCore's
 // gravity can be a degree off, enough to lift one end of a printed model.
 void level(geometry::Mesh& mesh, const FloorPlane& floor, const Vector3d& pivot) {
-    const Matrix3d r =
-        Eigen::Quaterniond::FromTwoVectors(floor.normal, Vector3d::UnitY()).toRotationMatrix();
+    // Rodrigues for normal -> +Y; the floor test guarantees normal.y > 0.9.
+    // Not Quaternion::FromTwoVectors: its SVD branch trips GCC 13's
+    // -Wmaybe-uninitialized, an error in CI.
+    const Vector3d n = floor.normal.normalized();
+    const Vector3d axis = n.cross(Vector3d::UnitY());
+    Matrix3d k;
+    k << 0.0, -axis.z(), axis.y(), axis.z(), 0.0, -axis.x(), -axis.y(), axis.x(), 0.0;
+    const Matrix3d r = Matrix3d::Identity() + k + k * k / (1.0 + n.y());
     for (std::size_t i = 0; i < mesh.vertex_count(); ++i) {
         geometry::MeshVertex& v = mesh.vertices_mut()[i];
         v.position = (r * (v.position.cast<double>() - pivot) + pivot).cast<float>();
