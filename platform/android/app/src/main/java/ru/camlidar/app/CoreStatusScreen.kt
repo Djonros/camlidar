@@ -10,11 +10,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -39,31 +45,29 @@ import ru.camlidar.app.L10n.sub
 import ru.camlidar.app.L10n.sub2
 
 /**
- * Skeleton status screen plus the license section (docs/monetization.md):
- * a guided three-step flow - copy the device code, email it to the owner
- * (mailto with prefilled subject and body), import the emailed .license via
- * the system picker (SAF) or "Open with". Capture/scan UI replaces this in
- * the capture increment.
+ * Settings: license (docs/monetization.md; copy the device code, email it,
+ * import the .license through the system picker or "Open with"), updates,
+ * language and version details.
  */
 
 private val ISO_UTC: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
 
 @Composable
-fun CoreStatusScreen(
+fun SettingsScreen(
     coreVersion: String,
     backendName: String,
     memoryBudgetBytes: Long,
     licenseVersion: Int,
     lang: L10n.Lang,
     onLangChange: (L10n.Lang) -> Unit,
-    onOpenScan: () -> Unit,
-    onOpenViewer: () -> Unit,
+    onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     // App-wide language choice (RU/EN), persisted in app-private prefs;
     // owned by MainActivity so the choice survives screen switches.
     val s = L10n.strings(lang)
+    val t = UiText.of(lang)
     val deviceCode = remember { DeviceCode.displayCode(context) }
     // Keyed on licenseVersion: MainActivity bumps it after an import through
     // "Open with", so the status line re-reads the core state.
@@ -95,27 +99,17 @@ fun CoreStatusScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(text = "Camlidar", style = MaterialTheme.typography.headlineMedium)
-
-        Button(onClick = onOpenScan) {
-            Text(text = s.scanTitle)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = t.back)
+            }
+            Text(text = t.settings, style = MaterialTheme.typography.titleLarge)
         }
-
-        OutlinedButton(onClick = onOpenViewer) {
-            Text(text = s.viewerTitle)
-        }
-
-        Text(text = sub(s.coreLabel, coreVersion), style = MaterialTheme.typography.bodyMedium)
-        Text(text = sub(s.backendLabel, backendName), style = MaterialTheme.typography.bodyMedium)
-        Text(
-            text = sub(s.memoryLabel, "${memoryBudgetBytes / (1024L * 1024L)}"),
-            style = MaterialTheme.typography.bodyMedium,
-        )
 
         Text(
             text = s.licenseTitle,
@@ -222,6 +216,18 @@ fun CoreStatusScreen(
                 label = { Text("Русский") },
             )
         }
+        Text(
+            text = t.about,
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(top = 16.dp),
+        )
+        Text(
+            text = UiText.fill(t.version, coreVersion) + ", " +
+                sub(s.backendLabel, backendName) + ", " +
+                sub(s.memoryLabel, "${memoryBudgetBytes / (1024L * 1024L)}"),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(bottom = 24.dp),
+        )
     }
 }
 

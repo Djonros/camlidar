@@ -78,6 +78,8 @@ class ScanRenderer(
     private val onDistance: (distanceM: Double, validRatio: Double) -> Unit = { _, _ -> },
     // [resolved, minMm, maxMm, targetMm, volumeRadiusMm, voxelMm].
     private val onProfileInfo: (info: LongArray) -> Unit = {},
+    // Camera pose of every photo handed to the keyframe track (GL thread).
+    private val onCoveragePose: (corePose: DoubleArray) -> Unit = {},
 ) : GLSurfaceView.Renderer {
 
     // ARCore Session is not thread-safe: lifecycle callbacks run on the
@@ -134,6 +136,9 @@ class ScanRenderer(
     // On by default: the photos feed the on-phone photo mesh and .cmlscan.
     @Volatile private var keyframeTrackEnabled = true
     private var lastKeyframePose = DoubleArray(0)
+    // The depth mesh is a debugging aid since photos make the model: hidden
+    // it is not extracted either, which keeps the phone cooler.
+    @Volatile private var draftVisible = false
     private var keyframeStreamIndex = 0
     private var keyframeDroppedByQueue = 0
     // Frames the CPU camera image was unavailable for (device-dependent);
@@ -505,6 +510,18 @@ class ScanRenderer(
             "retry=$attempt/$MAX_RETRY_ATTEMPTS"
         }
         return errorCode(e) + "@" + stage + " " + suffix
+    }
+
+    /**
+     * Final teardown when the capture screen goes away: every screen entry
+     * creates its own session, and a merely paused one keeps its memory.
+     */
+    fun close() {
+        pauseSession()
+        stopKeyframeWriter()
+        synchronized(sessionLock) {
+            discardSessionLocked()
+        }
     }
 
     fun pauseSession() {
@@ -1401,6 +1418,8 @@ class ScanRenderer(
             // (visible in stats via droppedByOverflow comparison).
             if (!keyframeQueue.offer(job)) {
                 keyframeDroppedByQueue++
+            } else {
+                onCoveragePose(corePose.copyOf())
             }
         }
     }
@@ -1577,6 +1596,9 @@ class ScanRenderer(
     // ---- preview ----
 
     private fun updatePreview() {
+        if (!draftVisible) {
+            return
+        }
         // Extraction + full mesh copy through JNI at 4 Hz, not per fused
         // frame. At 20 fused frames/s a large scan copied tens of megabytes
         // per second and re-ran marching tetrahedra just to refresh a
@@ -1742,8 +1764,18 @@ class ScanRenderer(
         return p
     }
 
+    fun setDraftVisible(visible: Boolean) {
+        if (visible && !draftVisible) {
+            invalidatePreview()
+        }
+        draftVisible = visible
+    }
+
     private fun drawCloud() {
         val vb = vertexBuffer ?: return
+        if (!draftVisible) {
+            return
+        }
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(program)
 
@@ -1766,6 +1798,9 @@ class ScanRenderer(
     }
 
     private fun drawVolumeGizmo() {
+        if (!draftVisible) {
+            return
+        }
         val vol = volume
         if (!vol.enabled || gizmoProgram == 0) {
             return

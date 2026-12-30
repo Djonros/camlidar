@@ -19,6 +19,7 @@
 #include "camlidar/capture/PhotoReconstruct.h"
 #include "camlidar/capture/ScanProfile.h"
 #include "camlidar/capture/TurntableStage.h"
+#include "camlidar/export/ModelFile.h"
 #include "camlidar/export/ObjWriter.h"
 #include "camlidar/export/PlyWriter.h"
 #include "camlidar/export/StlWriter.h"
@@ -165,6 +166,8 @@ std::optional<camlidar::geometry::Mesh> g_photo_mesh;
 // without the floor; g_photo_with_floor selects what is shown and exported.
 std::optional<camlidar::geometry::Mesh> g_photo_scene;
 bool g_photo_with_floor = false;
+// The mesh slot can also hold a saved depth scan (scanModelLoad).
+bool g_photo_from_depth = false;
 std::uint64_t g_scan_generation = 0;  // bumped by scanStart / scanReset
 
 // Photo job: frames are staged by one worker thread, then scanPhotoRun
@@ -1554,6 +1557,7 @@ Java_ru_camlidar_app_CamlidarCapture_scanPhotoRun(JNIEnv* /*env*/, jobject /*thi
                 g_photo_scene = std::move(scene);
             }
             g_photo_with_floor = false;
+            g_photo_from_depth = false;
             // Crop and scale of the previous model make no sense here.
             g_mesh_edit = camlidar::capture::MeshEditConfig{};
             ++g_mesh_edit_version;
@@ -1603,7 +1607,7 @@ JNIEXPORT jlongArray JNICALL
 Java_ru_camlidar_app_CamlidarCapture_scanMeshSource(JNIEnv* env, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lock(g_fusion_mutex);
     jlong info[4] = {0, 0, 0, 0};
-    if (g_photo_mesh.has_value()) {
+    if (g_photo_mesh.has_value() && !g_photo_from_depth) {
         info[0] = !g_photo_scene.has_value() ? 1 : (g_photo_with_floor ? 3 : 2);
         info[1] = static_cast<jlong>(g_photo_stats.frames_used);
         info[2] = static_cast<jlong>(std::lround(g_photo_stats.voxel_m * 10000.0));
@@ -1627,6 +1631,108 @@ Java_ru_camlidar_app_CamlidarCapture_scanSetPhotoFloor(JNIEnv* /*env*/, jobject 
         ++g_mesh_edit_version;
         g_edited_valid = false;
     }
+}
+
+// ---- saved models (the app's model list) -----------------------------------
+
+namespace {
+std::string path_from_bytes(JNIEnv* env, jbyteArray bytes) {
+    std::string path;
+    if (bytes != nullptr) {
+        path.resize(static_cast<std::size_t>(env->GetArrayLength(bytes)));
+        env->GetByteArrayRegion(bytes, 0, static_cast<jsize>(path.size()),
+                                reinterpret_cast<jbyte*>(path.data()));
+    }
+    return path;
+}
+}  // namespace
+
+// Saves what the viewer shows, without the edit overlay: the photo mesh with
+// its scene, or the depth mesh when there is none. Call off the main thread.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanModelSave(JNIEnv* env, jobject /*thiz*/,
+                                                   jbyteArray path_bytes) {
+    const std::string path = path_from_bytes(env, path_bytes);
+    camlidar::export_::ModelInfo info;
+    camlidar::geometry::Mesh mesh;
+    std::optional<camlidar::geometry::Mesh> scene;
+    {
+        // Copy under the lock, write without it: the viewer keeps drawing.
+        std::lock_guard<std::mutex> lock(g_fusion_mutex);
+        if (g_photo_mesh.has_value()) {
+            mesh = *g_photo_mesh;
+            scene = g_photo_scene;
+            info.from_depth = g_photo_from_depth;
+            info.photos = g_photo_stats.frames_used;
+            info.voxel_m = static_cast<float>(g_photo_stats.voxel_m);
+            info.completed_share = static_cast<float>(g_photo_stats.completed_share);
+        } else {
+            if (g_fusion == nullptr) {
+                return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 8});
+            }
+            auto built = g_fusion->build_mesh();
+            if (!built) {
+                return error_code(built.error());
+            }
+            mesh = std::move(built.value());
+            info.from_depth = true;
+        }
+    }
+    const auto saved = camlidar::export_::save_model(path.c_str(), info, mesh,
+                                                     scene.has_value() ? &*scene : nullptr);
+    return saved ? ok() : error_code(saved.error());
+}
+
+// Shows a saved model. Needs a session (scanStart) and drops the edits.
+JNIEXPORT jint JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanModelLoad(JNIEnv* env, jobject /*thiz*/,
+                                                   jbyteArray path_bytes) {
+    const std::string path = path_from_bytes(env, path_bytes);
+    auto model = camlidar::export_::load_model(path.c_str());
+    if (!model) {
+        return error_code(model.error());
+    }
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr) {
+        return error_code(camlidar::Error{camlidar::CoreError::Cancelled, 9});
+    }
+    camlidar::export_::Model& m = model.value();
+    g_photo_mesh = std::move(m.mesh);
+    g_photo_scene = std::move(m.scene);
+    g_photo_with_floor = false;
+    g_photo_from_depth = m.info.from_depth;
+    g_photo_stats = camlidar::capture::PhotoReconstructStats{};
+    g_photo_stats.frames_used = m.info.photos;
+    g_photo_stats.voxel_m = static_cast<double>(m.info.voxel_m);
+    g_photo_stats.completed_share = static_cast<double>(m.info.completed_share);
+    reset_mesh_edit_locked();
+    return ok();
+}
+
+// Bounding box of the edited mesh in millimeters [x, y, z], Y is height.
+// Null while there is no mesh.
+JNIEXPORT jlongArray JNICALL
+Java_ru_camlidar_app_CamlidarCapture_scanMeshSize(JNIEnv* env, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(g_fusion_mutex);
+    if (g_fusion == nullptr || refresh_edited_cache_locked().code != camlidar::CoreError::None ||
+        g_edited_packed.empty()) {
+        return nullptr;
+    }
+    jlong size[3] = {0, 0, 0};
+    for (std::size_t c = 0; c < 3; ++c) {
+        float lo = g_edited_packed[c];
+        float hi = lo;
+        for (std::size_t i = c; i < g_edited_packed.size(); i += 6) {
+            lo = std::min(lo, g_edited_packed[i]);
+            hi = std::max(hi, g_edited_packed[i]);
+        }
+        size[c] = static_cast<jlong>(std::lround((hi - lo) * 1000.0f));
+    }
+    jlongArray out = env->NewLongArray(3);
+    if (out != nullptr) {
+        env->SetLongArrayRegion(out, 0, 3, size);
+    }
+    return out;
 }
 
 }  // extern "C"

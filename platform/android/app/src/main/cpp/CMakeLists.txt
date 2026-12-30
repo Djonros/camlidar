@@ -51,6 +51,7 @@ add_library(camlidar_jni SHARED
     ${CAMLIDAR_CORE_DIR}/src/PlyWriter.cpp
     ${CAMLIDAR_CORE_DIR}/src/ObjWriter.cpp
     ${CAMLIDAR_CORE_DIR}/src/StlWriter.cpp
+    ${CAMLIDAR_CORE_DIR}/src/ModelFile.cpp
     ${CAMLIDAR_CORE_DIR}/src/CpuBackend.cpp
     ${CAMLIDAR_CORE_DIR}/src/MappedFile_posix.cpp
     ${CAMLIDAR_CORE_DIR}/src/LicenseTypes.cpp
@@ -66,7 +67,7 @@ target_include_directories(camlidar_jni
 
 # App version string for cmlscan.json (kept in sync with build.gradle.kts
 # versionName by CI release workflow; update both on a version bump).
-target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.35")
+target_compile_definitions(camlidar_jni PRIVATE CAMLIDAR_APP_VERSION="0.1.36")
 
 find_library(log-lib log)
 target_link_libraries(camlidar_jni PRIVATE ${log-lib} android ed25519)
