@@ -43,8 +43,8 @@ android {
         applicationId = "ru.camlidar.app"
         minSdk = 29          // Android 10 per product requirements
         targetSdk = 34
-        versionCode = 33
-        versionName = "0.1.33"
+        versionCode = 34
+        versionName = "0.1.34"
 
         ndk {
             // LiDAR does not exist on Android; arm64-v8a covers target devices.
