@@ -51,3 +51,7 @@ license-priv.hex
 
 # RUFP Desktop local state
 .rufp/
+
+# camlidar-studio output (user scans)
+/results/
+/work/

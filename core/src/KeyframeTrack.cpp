@@ -147,6 +147,11 @@ std::vector<KeyframeRecord> KeyframeTrack::records() const {
     return records_;
 }
 
+KeyframeRecord KeyframeTrack::record_at(std::size_t index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return index < records_.size() ? records_[index] : KeyframeRecord{};
+}
+
 std::size_t KeyframeTrack::size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return records_.size();

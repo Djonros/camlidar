@@ -325,6 +325,44 @@ fun ScanScreen(
             renderer.attachGestures(this)
         }
     }
+    // Mesh from the keyframe photos, computed on the phone. Camera and
+    // preview are paused meanwhile: the job wants all cores and the phone
+    // is already warm after a scan.
+    var photoPercent by remember { mutableStateOf(-1) }
+    fun buildFromPhotosAsync() {
+        if (photoPercent >= 0 || exporting || reprocessing || applyingProfile) {
+            return
+        }
+        renderer.stopCapture()
+        glView.onPause()
+        renderer.pauseSession()
+        glView.keepScreenOn = true
+        photoPercent = 0
+        status = null
+        scope.launch(Dispatchers.IO) {
+            val rc = PhotoMesher.run { percent ->
+                scope.launch(Dispatchers.Main) {
+                    if (photoPercent >= 0) photoPercent = percent
+                }
+            }
+            val used = CamlidarCapture.scanPhotoStats()?.getOrNull(0) ?: 0L
+            scope.launch(Dispatchers.Main) {
+                photoPercent = -1
+                glView.keepScreenOn = false
+                status = when (rc) {
+                    CamlidarJni.ERR_OK -> L10n.sub(s.scanPhotoDone, "$used")
+                    CamlidarJni.ERR_CANCELLED -> s.scanPhotoCancelled
+                    PhotoMesher.ERR_NO_MATCH -> s.scanPhotoNoMatch
+                    else -> L10n.sub(s.scanPhotoFailed, "$rc")
+                }
+                val state = (context as? ComponentActivity)?.lifecycle?.currentState
+                if (state?.isAtLeast(Lifecycle.State.RESUMED) == true) {
+                    glView.onResume()
+                    renderer.resumeSession()
+                }
+            }
+        }
+    }
     DisposableEffect(cameraGranted, glView) {
         val activity = context as? ComponentActivity
         val observer = LifecycleEventObserver { _, event ->
@@ -672,9 +710,27 @@ fun ScanScreen(
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
+        if (photoPercent >= 0) {
+            Text(
+                text = L10n.sub(s.scanPhotoRunning, "$photoPercent"),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            OutlinedButton(onClick = { CamlidarCapture.scanPhotoCancel() }) {
+                Text(text = s.scanCancel)
+            }
+        } else {
+            Button(
+                onClick = { buildFromPhotosAsync() },
+                enabled = !exporting && !reprocessing && !applyingProfile &&
+                    (keyframeStats?.getOrNull(0) ?: 0) >= PhotoMesher.MIN_KEYFRAMES,
+            ) {
+                Text(text = s.scanPhotoMesh)
+            }
+            Text(text = s.scanPhotoHint, style = MaterialTheme.typography.bodySmall)
+        }
         OutlinedButton(
             onClick = { exportCmlscanAsync() },
-            enabled = !exporting && (keyframeStats?.getOrNull(0) ?: 0) >= 2,
+            enabled = !exporting && photoPercent < 0 && (keyframeStats?.getOrNull(0) ?: 0) >= 2,
         ) {
             Text(text = s.scanExportCmlscan)
         }

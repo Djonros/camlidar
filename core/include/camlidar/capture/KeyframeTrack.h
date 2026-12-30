@@ -71,6 +71,8 @@ public:
 
     // Surviving records in capture order (post-thinning snapshot).
     [[nodiscard]] std::vector<KeyframeRecord> records() const;
+    // Copy of one record; an empty jpeg means the index is out of range.
+    [[nodiscard]] KeyframeRecord record_at(std::size_t index) const;
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::size_t dropped_by_overflow() const;
     [[nodiscard]] bool thinned() const;

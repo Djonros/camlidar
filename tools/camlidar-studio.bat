@@ -5,7 +5,7 @@ rem Requires python on PATH; COLMAP and OpenMVS on PATH (or edit the paths
 rem in the set lines below).
 
 set PYTHON=
-for /f "delims=" %%p in ('where python 2^>nul') do (set PYTHON=%%p & goto :have)
+for /f "delims=" %%p in ('where python 2^>nul') do (set "PYTHON=%%p" & goto :have)
 echo python not found on PATH - install Python 3.10+ from https://python.org
 pause
 exit /b 1
