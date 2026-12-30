@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -65,6 +66,12 @@ Result<void, Error> write_ascii(const ::camlidar::geometry::Mesh& mesh, const ch
     out += "property float nx\n";
     out += "property float ny\n";
     out += "property float nz\n";
+    const std::uint8_t* colors = mesh.has_colors() ? mesh.colors() : nullptr;
+    if (colors != nullptr) {
+        out += "property uchar red\n";
+        out += "property uchar green\n";
+        out += "property uchar blue\n";
+    }
     out += "element face ";
     out += std::to_string(triangle_count);
     out += "\n";
@@ -85,6 +92,10 @@ Result<void, Error> write_ascii(const ::camlidar::geometry::Mesh& mesh, const ch
         append_float(out, v.normal.y(), precision);
         out += ' ';
         append_float(out, v.normal.z(), precision);
+        for (std::size_t c = 0; colors != nullptr && c < 3; ++c) {
+            out += ' ';
+            out += std::to_string(static_cast<int>(colors[i * 3 + c]));
+        }
         out += '\n';
     }
 

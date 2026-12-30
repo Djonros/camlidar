@@ -5,6 +5,7 @@
 // Vertex layout is packed float32; positions are meters in object space.
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -26,6 +27,7 @@ public:
         vertices_.clear();
         indices_.clear();
         uvs_.clear();
+        colors_.clear();
     }
 
     [[nodiscard]] std::size_t vertex_count() const noexcept { return vertices_.size(); }
@@ -42,6 +44,14 @@ public:
 
     // UV storage: 2 floats per vertex, u then v. Empty when untextured.
     [[nodiscard]] const float* uvs() const noexcept { return uvs_.data(); }
+
+    // Vertex colours: sRGB bytes, r g b per vertex. Empty when uncoloured;
+    // ignored (has_colors() false) unless they match the vertex count.
+    [[nodiscard]] bool has_colors() const noexcept {
+        return !colors_.empty() && colors_.size() == vertices_.size() * 3;
+    }
+    [[nodiscard]] const std::uint8_t* colors() const noexcept { return colors_.data(); }
+    void set_colors(std::vector<std::uint8_t> rgb) { colors_ = std::move(rgb); }
 
     // Reserve without touching capacity growth policy (callers pre-size).
     void reserve(std::size_t vertices, std::size_t triangles) {
@@ -64,6 +74,7 @@ private:
     std::vector<MeshVertex> vertices_;
     std::vector<Index> indices_;
     std::vector<float> uvs_;
+    std::vector<std::uint8_t> colors_;
 };
 
 }  // namespace geometry

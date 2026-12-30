@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -69,6 +70,8 @@ void sphere_crop(const MeshEditConfig& config, geometry::Mesh& mesh,
     if (has_uvs) {
         uvs.reserve(inside_count * 2);
     }
+    std::vector<std::uint8_t> colors;
+    const bool has_colors = mesh.has_colors();
     for (std::size_t i = 0; i < vertex_total; ++i) {
         if (used[i] == 0) {
             continue;
@@ -78,6 +81,9 @@ void sphere_crop(const MeshEditConfig& config, geometry::Mesh& mesh,
         if (has_uvs) {
             uvs.push_back(mesh.uvs()[i * 2 + 0]);
             uvs.push_back(mesh.uvs()[i * 2 + 1]);
+        }
+        if (has_colors) {
+            colors.insert(colors.end(), mesh.colors() + i * 3, mesh.colors() + i * 3 + 3);
         }
     }
 
@@ -102,6 +108,7 @@ void sphere_crop(const MeshEditConfig& config, geometry::Mesh& mesh,
     for (std::size_t u = 0; u < uvs.size(); u += 2) {
         mesh.add_uv(uvs[u], uvs[u + 1]);
     }
+    mesh.set_colors(std::move(colors));
     for (std::size_t t = 0; t < indices.size(); t += 3) {
         mesh.add_triangle(indices[t + 0], indices[t + 1], indices[t + 2]);
     }
@@ -143,6 +150,8 @@ Result<void, Error> MeshEdit::compact(geometry::Mesh& mesh) {
     if (has_uvs) {
         uvs.reserve(used_count * 2);
     }
+    std::vector<std::uint8_t> colors;
+    const bool has_colors = mesh.has_colors();
     for (std::size_t i = 0; i < vertex_total; ++i) {
         if (used[i] == 0) {
             continue;
@@ -152,6 +161,9 @@ Result<void, Error> MeshEdit::compact(geometry::Mesh& mesh) {
         if (has_uvs) {
             uvs.push_back(mesh.uvs()[i * 2 + 0]);
             uvs.push_back(mesh.uvs()[i * 2 + 1]);
+        }
+        if (has_colors) {
+            colors.insert(colors.end(), mesh.colors() + i * 3, mesh.colors() + i * 3 + 3);
         }
     }
     std::vector<geometry::Mesh::Index> indices;
@@ -170,6 +182,7 @@ Result<void, Error> MeshEdit::compact(geometry::Mesh& mesh) {
     for (std::size_t u = 0; u < uvs.size(); u += 2) {
         mesh.add_uv(uvs[u], uvs[u + 1]);
     }
+    mesh.set_colors(std::move(colors));
     for (std::size_t t = 0; t < indices.size(); t += 3) {
         mesh.add_triangle(indices[t + 0], indices[t + 1], indices[t + 2]);
     }
