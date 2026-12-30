@@ -220,4 +220,15 @@ object CamlidarCapture {
 
     /** Shows or hides the floor of a photo mesh, for viewer and export. */
     external fun scanSetPhotoFloor(show: Boolean)
+
+    // ---- saved models, see ModelStore ----
+
+    /** Saves the shown mesh without edits. Off the main thread. CoreError. */
+    external fun scanModelSave(pathBytes: ByteArray): Int
+
+    /** Shows a saved model; needs a session (scanStart). CoreError. */
+    external fun scanModelLoad(pathBytes: ByteArray): Int
+
+    /** Size of the edited mesh in mm [x, height, z]; null without a mesh. */
+    external fun scanMeshSize(): LongArray?
 }

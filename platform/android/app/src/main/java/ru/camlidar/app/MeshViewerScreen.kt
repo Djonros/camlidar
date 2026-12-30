@@ -1,16 +1,22 @@
 package ru.camlidar.app
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.opengl.GLES20
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
-import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.ScaleGestureDetector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,24 +24,45 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
@@ -46,67 +73,82 @@ import java.nio.IntBuffer
 import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /**
- * Full-screen viewer over the fused cloud with an edit overlay: sphere
- * crop (tap the model to place the center), recenter and scale - the
- * exact mesh scanExport writes. Orbit with a drag, zoom with a pinch; the
- * shaded-mesh draw switches to a point cloud when the mesh genuinely has
- * no triangles or the user picks the points toggle.
+ * One saved model: large viewer, a few switches and one way out, "save or
+ * send". [fresh] = just scanned, its source photos are still in memory.
  */
 @Composable
-fun MeshViewerScreen(
+fun ModelScreen(
     lang: L10n.Lang,
+    modelId: String,
+    fresh: Boolean,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val t = UiText.of(lang)
     val s = L10n.strings(lang)
-    // Raw cloud counts (what scanStats reports) gate the controls below the
-    // GL view: the edited counts can legitimately hit zero when a crop
-    // removes everything, and the edit panel with "Reset edits" must stay
-    // reachable. The GL view itself is always composed - the stats callback
-    // is posted by the renderer's draw loop, so hiding the view whenever
-    // rawPoints is still zero would deadlock the screen on "empty".
+    val scope = rememberCoroutineScope()
+
+    var loading by remember { mutableStateOf(true) }
+    // False until this very model is in the core: it may still hold another.
+    var ready by remember { mutableStateOf(false) }
+    var title by remember { mutableStateOf("") }
+    var menu by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf(false) }
+    var saveFormats by remember { mutableStateOf<List<ModelFormat>?>(null) }
     var rawPoints by remember { mutableStateOf(0L) }
     var points by remember { mutableStateOf(0L) }
-    var triangles by remember { mutableStateOf(0L) }
     var cropped by remember { mutableStateOf(0L) }
     var showPoints by remember { mutableStateOf(false) }
+    var showColor by remember { mutableStateOf(true) }
+    var hasColor by remember { mutableStateOf(false) }
+    var showFloor by remember { mutableStateOf(false) }
+    // [source, photos used, voxel 0.1 mm, completed percent]
+    var source by remember { mutableStateOf(null as LongArray?) }
+    var sizeMm by remember { mutableStateOf(null as LongArray?) }
     var editing by remember { mutableStateOf(false) }
+    var sizing by remember { mutableStateOf(false) }
     var cropOn by remember { mutableStateOf(false) }
     var cropArmed by remember { mutableStateOf(false) }
     var cropCenter by remember { mutableStateOf(FloatArray(3)) }
     var radius by remember { mutableStateOf(0.15f) }
-    var recenter by remember { mutableStateOf(false) }
     var scale by remember { mutableStateOf(1.0f) }
     var status by remember { mutableStateOf<String?>(null) }
-    var hasColor by remember { mutableStateOf(false) }
-    var showColor by remember { mutableStateOf(true) }
-    // See CamlidarCapture.scanMeshSource.
-    var source by remember { mutableStateOf(CamlidarCapture.scanMeshSource()) }
+
+    // The size needs the edited mesh: off the main thread, and only once a
+    // slider rests.
+    LaunchedEffect(ready, showFloor, cropOn, cropCenter, radius, scale) {
+        if (ready) {
+            delay(150)
+            withContext(Dispatchers.IO) {
+                CamlidarCapture.scanMeshSource() to CamlidarCapture.scanMeshSize()
+            }.let { (from, size) ->
+                source = from
+                sizeMm = size
+            }
+        }
+    }
 
     fun pushEdit() {
         CamlidarCapture.scanSetMeshEdit(
-            cropOn,
-            cropCenter[0].toDouble(),
-            cropCenter[1].toDouble(),
-            cropCenter[2].toDouble(),
-            radius.toDouble(),
-            recenter,
-            scale != 1.0f,
-            scale.toDouble(),
+            cropOn, cropCenter[0].toDouble(), cropCenter[1].toDouble(), cropCenter[2].toDouble(),
+            radius.toDouble(), false, scale != 1.0f, scale.toDouble(),
         )
     }
 
     val renderer = remember {
         MeshViewerRenderer(
-            onStats = { raw, p, t, c ->
+            onStats = { raw, p, _, c ->
                 rawPoints = raw
                 points = p
-                triangles = t
                 cropped = c
             },
             onCropPicked = { hit ->
@@ -127,53 +169,31 @@ fun MeshViewerScreen(
         }
     }
 
-    // Export flow mirrors ScanScreen: write to cache through the same JNI
-    // gate, then copy to the user-chosen SAF destination. Off the main
-    // thread: the mesh build serializes the whole cloud under the fusion
-    // mutex.
-    val scope = rememberCoroutineScope()
-    var exporting by remember { mutableStateOf(false) }
-    var pendingExportFile by remember { mutableStateOf<File?>(null) }
-    val saveLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val src = pendingExportFile
-            pendingExportFile = null
-            if (uri == null || src == null) {
-                return@rememberLauncherForActivityResult
+    LaunchedEffect(modelId) {
+        val name = withContext(Dispatchers.IO) {
+            if (ModelStore.open(context, modelId)) {
+                ModelStore.find(context, modelId)?.name ?: ""
+            } else {
+                null
             }
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    src.inputStream().use { it.copyTo(out) }
-                } != null
-            }.getOrDefault(false)
-            status = if (ok) s.scanExportSaved else s.scanExportCopyFailed
-            src.delete()
         }
-
-    fun exportAsync(format: Int, fileName: String) {
-        if (exporting) {
-            return
+        loading = false
+        if (name == null) {
+            status = t.openFailed
+            return@LaunchedEffect
         }
-        exporting = true
-        status = s.scanExportPreparing
-        scope.launch(Dispatchers.IO) {
-            val tmp = File(context.cacheDir, fileName)
-            val rc = CamlidarCapture.scanExport(tmp.absolutePath.toByteArray(Charsets.UTF_8), format)
-            withContext(Dispatchers.Main) {
-                exporting = false
-                when (rc) {
-                    CamlidarJni.ERR_OK -> {
-                        pendingExportFile = tmp
-                        saveLauncher.launch(fileName)
-                    }
-                    CamlidarJni.ERR_LICENSE_REQUIRED -> status = s.scanExportNeedsLicense
-                    else -> status = s.scanExportFailed
-                }
+        title = name
+        ready = true
+        // Picture for the list, once the viewer has surely drawn the model.
+        if (!ModelStore.hasThumbnail(context, modelId)) {
+            delay(1500)
+            captureSquare(glView)?.let {
+                withContext(Dispatchers.IO) { ModelStore.saveThumbnail(context, modelId, it) }
             }
         }
     }
 
-    val activity = context as? ComponentActivity
+    val activity = context as? androidx.activity.ComponentActivity
     DisposableEffect(activity, glView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -186,207 +206,453 @@ fun MeshViewerScreen(
         if (activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true) {
             glView.onResume()
         }
-        onDispose { activity?.lifecycle?.removeObserver(observer); glView.onPause() }
+        onDispose {
+            activity?.lifecycle?.removeObserver(observer)
+            glView.onPause()
+        }
     }
+
+    val kind = source?.getOrNull(0) ?: 0L
+    val completed = source?.getOrNull(3) ?: 0L
+    val sizeText = sizeMm?.let { ModelStore.sizeText(it.toList(), t) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding(),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedButton(onClick = onBack) {
-                Text(text = s.scanBack)
+            IconButton(onClick = onBack) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = t.back)
             }
             Text(
-                text = s.viewerTitle,
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.padding(top = 8.dp),
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-        }
-        if (rawPoints > 0L) {
-            Text(
-                text = when (source?.getOrNull(0) ?: 0L) {
-                    1L -> L10n.sub(s.viewerFromPhotosScene, "${source?.getOrNull(1)}")
-                    2L, 3L -> L10n.sub(s.viewerFromPhotos, "${source?.getOrNull(1)}")
-                    else -> s.viewerFromDepth
-                },
-                style = MaterialTheme.typography.titleSmall,
-            )
-            val completed = source?.getOrNull(3) ?: 0L
-            if (source?.getOrNull(0) == 2L && completed >= 5L) {
-                Text(
-                    text = L10n.sub(s.viewerCompleted, "$completed"),
-                    style = MaterialTheme.typography.bodySmall,
-                )
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = t.more)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(text = t.rename) },
+                        onClick = {
+                            menu = false
+                            renaming = title
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(text = t.delete) },
+                        onClick = {
+                            menu = false
+                            deleting = true
+                        },
+                    )
+                }
             }
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
+                .weight(1f)
+                .background(Color(0xFF14171C)),
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { glView },
-            )
-            if (rawPoints <= 0L) {
+            AndroidView(modifier = Modifier.fillMaxSize(), factory = { glView })
+            if (!ready) {
+                Box(modifier = Modifier.fillMaxSize().background(Color(0xFF14171C)))
+            }
+            if (loading) {
                 Text(
-                    text = s.viewerEmpty,
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = t.loading,
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            } else if (!ready || rawPoints <= 0L) {
+                Text(
+                    text = status ?: t.nothingYet,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .align(androidx.compose.ui.Alignment.Center)
-                        .padding(8.dp),
+                        .align(Alignment.Center)
+                        .padding(16.dp),
                 )
             }
             if (cropArmed) {
                 Text(
-                    text = s.editCropArmed,
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = t.cropPick,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .align(androidx.compose.ui.Alignment.Center)
-                        .padding(8.dp),
+                        .align(Alignment.TopCenter)
+                        .padding(10.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                 )
             }
         }
-        if (rawPoints > 0L) {
-            Text(
-                text = L10n.sub2(s.viewerStatsLine, "$points", "$triangles"),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        if (ready && rawPoints > 0L) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (hasColor) {
-                    OutlinedButton(onClick = {
-                        showColor = !showColor
-                        renderer.setColorMode(showColor)
-                    }) {
-                        Text(text = if (showColor) s.viewerPlain else s.viewerColor)
-                    }
-                }
-                Button(onClick = {
-                    showPoints = !showPoints
-                    renderer.setPointMode(showPoints)
-                }) {
-                    Text(text = if (showPoints) s.viewerMesh else s.viewerPoints)
-                }
-                OutlinedButton(onClick = {
-                    editing = !editing
-                    if (!editing) {
-                        cropArmed = false
-                    }
-                    renderer.setCropArmed(editing && cropArmed)
-                }) {
-                    Text(text = s.editMode)
-                }
-                val kind = source?.getOrNull(0) ?: 0L
-                if (kind >= 2L) {
-                    OutlinedButton(onClick = {
-                        CamlidarCapture.scanSetPhotoFloor(kind == 2L)
-                        source = CamlidarCapture.scanMeshSource()
-                    }) {
-                        Text(text = if (kind == 2L) s.viewerShowFloor else s.viewerHideFloor)
-                    }
-                }
-            }
-            if (editing) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(onClick = {
-                        cropArmed = !cropArmed
-                        renderer.setCropArmed(cropArmed)
-                    }) {
-                        Text(
-                            text = if (cropOn || cropArmed) {
-                                L10n.sub(s.editRadius, String.format(Locale.US, "%.2f", radius))
-                            } else {
-                                s.editCrop
-                            },
-                        )
+                    if (hasColor) {
+                        Choice(t.colour, showColor) {
+                            showColor = !showColor
+                            renderer.setColorMode(showColor)
+                        }
                     }
-                    OutlinedButton(onClick = {
-                        recenter = !recenter
-                        pushEdit()
-                    }) {
-                        Text(
-                            text = if (recenter) "[x] ${s.editRecenter}" else s.editRecenter,
-                        )
+                    if (kind >= 2L) {
+                        Choice(t.floor, showFloor) {
+                            showFloor = !showFloor
+                            CamlidarCapture.scanSetPhotoFloor(showFloor)
+                        }
+                    }
+                    Choice(t.crop, editing) {
+                        editing = !editing
+                        if (!editing) cropArmed = false
+                        renderer.setCropArmed(editing && cropArmed)
+                    }
+                    Choice(t.size, sizing) { sizing = !sizing }
+                    Choice(t.points, showPoints) {
+                        showPoints = !showPoints
+                        renderer.setPointMode(showPoints)
                     }
                 }
-                if (cropOn || cropArmed) {
+                val note = when {
+                    sizeText == null -> ""
+                    kind == 1L -> UiText.fill(t.sceneNote, sizeText)
+                    kind == 0L -> UiText.fill(t.draftNote, sizeText)
+                    else -> UiText.fill(t.completed, sizeText, completed)
+                }
+                Text(text = note, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (editing) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            cropArmed = !cropArmed
+                            renderer.setCropArmed(cropArmed)
+                        }) {
+                            Text(text = if (cropOn || cropArmed) {
+                                UiText.fill(t.cropRadius,
+                                    String.format(Locale.US, "%.0f", radius * 100.0))
+                            } else t.crop)
+                        }
+                        if (cropOn || cropArmed) {
+                            Slider(
+                                value = radius,
+                                onValueChange = { radius = it; pushEdit() },
+                                valueRange = 0.02f..1.0f,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    if (cropped > 0L) {
+                        Text(
+                            text = L10n.sub2(s.editInfo, "$cropped", "$points"),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    TextButton(onClick = {
+                        cropOn = false; cropArmed = false; radius = 0.15f
+                        renderer.setCropArmed(false); pushEdit()
+                    }) { Text(text = t.reset) }
+                }
+            }
+            if (sizing) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
-                        text = s.editCropHint,
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "×" + String.format(Locale.US, "%.1f", scale),
+                        style = MaterialTheme.typography.bodyMedium,
                     )
                     Slider(
-                        value = radius,
-                        onValueChange = { value ->
-                            radius = value
-                            pushEdit()
-                        },
-                        valueRange = 0.02f..1.0f,
+                        value = scale,
+                        onValueChange = { scale = it; pushEdit() },
+                        valueRange = 0.1f..5.0f,
+                        modifier = Modifier.weight(1f),
                     )
-                }
-                Text(
-                    text = L10n.sub(s.editScale, String.format(Locale.US, "%.1f", scale)),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Slider(
-                    value = scale,
-                    onValueChange = { value ->
-                        scale = value
-                        pushEdit()
-                    },
-                    valueRange = 0.1f..5.0f,
-                )
-                OutlinedButton(onClick = {
-                    cropOn = false
-                    cropArmed = false
-                    recenter = false
-                    scale = 1.0f
-                    radius = 0.15f
-                    renderer.setCropArmed(false)
-                    pushEdit()
-                }) {
-                    Text(text = s.editReset)
-                }
-                if (cropped > 0L) {
-                    Text(
-                        text = L10n.sub2(s.editInfo, "$cropped", "$points"),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                    TextButton(onClick = { scale = 1.0f; pushEdit() }) { Text(text = t.reset) }
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        }
+        if (ready && rawPoints > 0L) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(onClick = { exportAsync(0, "camlidar-scan.ply") }) {
-                    Text(text = s.viewerExportPly)
+                status?.let {
+                    Text(text = it, style = MaterialTheme.typography.bodyMedium)
                 }
-                OutlinedButton(onClick = { exportAsync(1, "camlidar-scan.obj") }) {
-                    Text(text = s.viewerExportObj)
+                Button(
+                    onClick = { saveFormats = ModelFormat.values().toList() },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                ) {
+                    Text(text = t.saveOrSend, style = MaterialTheme.typography.titleMedium)
                 }
-                OutlinedButton(onClick = { exportAsync(2, "camlidar-scan.stl") }) {
-                    Text(text = s.viewerExportStl)
+                OutlinedButton(
+                    onClick = { saveFormats = listOf(ModelFormat.STL) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Text(text = t.forPrint)
                 }
             }
-            if (status != null) {
-                Text(text = status!!, style = MaterialTheme.typography.bodySmall)
-            }
-            Text(text = s.viewerHint, style = MaterialTheme.typography.bodySmall)
         }
     }
+
+    saveFormats?.let { formats ->
+        SavePanel(
+            t = t,
+            baseName = fileName(title),
+            formats = formats,
+            withPhotos = fresh && formats.size > 1,
+            onDismiss = { saveFormats = null },
+            onMessage = {
+                status = it
+                saveFormats = null
+            },
+        )
+    }
+    renaming?.let { value ->
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text(text = t.rename) },
+            text = {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { renaming = it.take(60) },
+                    label = { Text(text = t.name) },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val name = value.trim()
+                    renaming = null
+                    if (name.isNotEmpty()) {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                ModelStore.rename(context, modelId, name)
+                            }
+                            if (ok) title = name else status = t.saveFailed
+                        }
+                    }
+                }) { Text(text = t.ok) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renaming = null }) { Text(text = t.cancel) }
+            },
+        )
+    }
+    if (deleting) {
+        AlertDialog(
+            onDismissRequest = { deleting = false },
+            text = { Text(text = UiText.fill(t.deleteAsk, title)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleting = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { ModelStore.delete(context, modelId) }
+                        onBack()
+                    }
+                }) { Text(text = t.delete, color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = false }) { Text(text = t.cancel) }
+            },
+        )
+    }
+}
+
+/** Centre square of the GL view, 256 px; null when the copy fails. */
+private suspend fun captureSquare(view: GLSurfaceView): Bitmap? {
+    if (view.width <= 0 || view.height <= 0) {
+        return null
+    }
+    val full = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+    val ok = suspendCancellableCoroutine { done ->
+        try {
+            PixelCopy.request(
+                view, full, { rc -> done.resume(rc == PixelCopy.SUCCESS) },
+                Handler(Looper.getMainLooper()),
+            )
+        } catch (_: IllegalArgumentException) {
+            done.resume(false) // the surface is already gone
+        }
+    }
+    if (!ok) {
+        return null
+    }
+    val side = minOf(full.width, full.height)
+    val square =
+        Bitmap.createBitmap(full, (full.width - side) / 2, (full.height - side) / 2, side, side)
+    return Bitmap.createScaledBitmap(square, 256, 256, true)
+}
+
+/** Model name as a file name every system accepts. */
+internal fun fileName(title: String): String =
+    title.map { if (it.isLetterOrDigit() || it == '-') it else '_' }
+        .joinToString("").trim('_').ifEmpty { "camlidar-model" }
+
+@Composable
+private fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(selected = selected, onClick = onClick, label = { Text(text = label) })
+}
+
+enum class ModelFormat(val id: Int, val ext: String, val mime: String) {
+    PLY(0, "ply", "application/octet-stream"),
+    OBJ(1, "obj", "model/obj"),
+    STL(2, "stl", "model/stl"),
+}
+
+/** "Save or send": format list, then the system save dialog or share sheet. */
+@Composable
+private fun SavePanel(
+    t: UiText,
+    baseName: String,
+    formats: List<ModelFormat>,
+    withPhotos: Boolean,
+    onDismiss: () -> Unit,
+    onMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<File?>(null) }
+    val saveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val file = pending
+        pending = null
+        if (uri == null || file == null) {
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) }
+                    } != null
+                }.getOrDefault(false)
+            }
+            onMessage(if (ok) t.saved else t.saveFailed)
+        }
+    }
+
+    // Writes the file off the main thread, then hands it over.
+    fun produce(ext: String, write: (ByteArray) -> Int, then: (File) -> Unit) {
+        if (busy) {
+            return
+        }
+        busy = true
+        scope.launch {
+            val dir = File(context.cacheDir, "exports")
+            val file = File(dir, "$baseName.$ext")
+            val rc = withContext(Dispatchers.IO) {
+                // Earlier exports are only copies; keep the cache small.
+                dir.deleteRecursively()
+                dir.mkdirs()
+                write(file.absolutePath.toByteArray(Charsets.UTF_8))
+            }
+            busy = false
+            when (rc) {
+                CamlidarJni.ERR_OK -> then(file)
+                CamlidarJni.ERR_LICENSE_REQUIRED -> onMessage(t.needLicense)
+                else -> onMessage(t.saveFailed)
+            }
+        }
+    }
+
+    @Composable
+    fun FileRow(label: String, ext: String, mime: String, write: (ByteArray) -> Int) {
+        Text(text = label, style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                enabled = !busy,
+                onClick = {
+                    produce(ext, write) {
+                        pending = it
+                        saveLauncher.launch(it.name)
+                    }
+                },
+            ) { Text(text = t.save) }
+            OutlinedButton(
+                enabled = !busy,
+                onClick = { produce(ext, write) { shareFile(context, it, mime) } },
+            ) { Text(text = t.send) }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(text = t.saveOrSend) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (format in formats) {
+                    val label = when (format) {
+                        ModelFormat.PLY -> t.fmtPly
+                        ModelFormat.OBJ -> t.fmtObj
+                        ModelFormat.STL -> t.fmtStl
+                    }
+                    FileRow(label, format.ext, format.mime) {
+                        CamlidarCapture.scanExport(it, format.id)
+                    }
+                }
+                if (withPhotos) {
+                    FileRow(t.sourcePhotos, "cmlscan", "application/octet-stream") {
+                        CamlidarCapture.scanKeyframeExport(it)
+                    }
+                }
+                if (busy) {
+                    Text(text = t.preparing)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) { Text(text = t.close) }
+        },
+    )
+}
+
+private fun shareFile(context: Context, file: File, mime: String) {
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching { context.startActivity(Intent.createChooser(intent, null)) }
 }
 
 /**
@@ -533,11 +799,6 @@ private class MeshViewerRenderer(
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             return
         }
-        // Post the raw counts before the edit-info read: scanMeshEditInfo
-        // holds the fusion mutex while the mesh build runs (cleanup steps
-        // included), and that build can take a while on a fresh scan -
-        // posting first keeps the screen off the "empty" gate meanwhile.
-        mainHandler.post { onStats(stats[1], 0, 0, 0) }
         val editInfo = CamlidarCapture.scanMeshEditInfo()
         if (editInfo == null) {
             // The fusion session died between the two reads (Reset): the
@@ -546,7 +807,11 @@ private class MeshViewerRenderer(
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             return
         }
-        mainHandler.post { onStats(stats[1], editInfo[4], editInfo[5], editInfo[1]) }
+        // A crop can hide everything: the dropped triangles still count as a
+        // model, otherwise the reset button would vanish with it.
+        mainHandler.post {
+            onStats(editInfo[4] + editInfo[1], editInfo[4], editInfo[5], editInfo[1])
+        }
         val key = stats[0] * 1000003L + editInfo[0]
         if (key != lastKey) {
             lastKey = key

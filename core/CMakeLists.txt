@@ -6,6 +6,7 @@ add_library(camlidar_core STATIC
     src/PlyWriter.cpp
     src/ObjWriter.cpp
     src/StlWriter.cpp
+    src/ModelFile.cpp
     src/CpuBackend.cpp
     src/LicenseTypes.cpp
     src/LicenseVerifier.cpp
