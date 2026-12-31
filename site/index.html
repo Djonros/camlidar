@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Camlidar: 3D-сканер в телефоне</title>
+<meta name="description" content="Приложение для Android: обойдите предмет с телефоном и получите цветную 3D-модель или файл для 3D-печати. Обработка идёт на самом телефоне.">
+<meta name="theme-color" content="#0b1630">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Camlidar: 3D-сканер в телефоне">
+<meta property="og:description" content="Обойдите предмет с телефоном и получите цветную 3D-модель или файл для 3D-печати.">
+<meta property="og:url" content="https://djonros.github.io/camlidar/">
+<meta property="og:image" content="https://djonros.github.io/camlidar/assets/og.png">
+<link rel="canonical" href="https://djonros.github.io/camlidar/">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon-48.png" sizes="48x48">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="wrap top">
+  <a href="./"><img src="assets/logo.svg" width="168" height="50" alt="Camlidar"></a>
+  <nav aria-label="Разделы"><a href="#how">Как снимать</a><a href="#license">Лицензия</a><a href="#faq">Вопросы</a></nav>
+</header>
+<main>
+<div class="hero"><div class="wrap">
+  <div class="say">
+    <h1>Обойдите предмет с&nbsp;телефоном и&nbsp;получите 3D-модель</h1>
+    <p>Camlidar снимает фото, пока вы идёте вокруг, и собирает из них цветную модель. Всё считается на самом телефоне, фотографии никуда не отправляются.</p>
+    <div class="acts"><a class="btn" id="get" href="https://github.com/Djonros/camlidar/releases/latest">Скачать для Android</a><a class="btn quiet" href="#license">Цены</a></div>
+    <small><span id="ver"></span>Android 10 и новее, нужна поддержка ARCore. Снимать и смотреть модели можно бесплатно.</small>
+  </div>
+  <figure class="stage" style="margin:0">
+    <div class="view"><img class="still" src="assets/scan.webp" alt="3D-модель оранжевого рифлёного бокса с ремнём, снятая телефоном">
+    <canvas id="scan" hidden role="img" aria-label="Вращающаяся 3D-модель оранжевого бокса"></canvas></div>
+    <div class="modes" id="modes" role="group" aria-label="Вид модели" hidden><button type="button" data-m="0" aria-pressed="false">Точки</button><button type="button" data-m="1" aria-pressed="false">Форма</button><button type="button" data-m="2" aria-pressed="true">Цвет</button></div>
+    <figcaption>Настоящий скан, снят телефоном: 36&nbsp;×&nbsp;24&nbsp;×&nbsp;24&nbsp;см<span id="drag"></span></figcaption>
+  </figure>
+</div></div>
+
+<section id="how"><div class="wrap">
+  <h2>Как снимать</h2>
+  <ol class="steps">
+    <li><h3>Поставьте предмет</h3><p>На пол или стол с рисунком, при хорошем свете. Вокруг нужно место, чтобы пройти.</p></li>
+    <li><h3>Обойдите кругом</h3><p>Кольцо на экране показывает, какие стороны уже сняты и куда идти дальше.</p></li>
+    <li><h3>Нажмите «Стоп»</h3><p>Телефон сам соберёт модель, отделит её от пола и сохранит в список.</p></li>
+  </ol>
+  <table>
+    <tr><th scope="col">Файл</th><th scope="col">Для чего</th></tr>
+    <tr><th scope="row">STL</th><td>3D-печать: размеры в миллиметрах, замкнутая модель с плоским дном</td></tr>
+    <tr><th scope="row">PLY, OBJ</th><td>Blender и другие 3D-редакторы, модель с цветом</td></tr>
+  </table>
+</div></section>
+
+<section class="fit"><div class="wrap">
+  <h2>Что получится, а что нет</h2>
+  <div class="cols">
+    <div><h3>Подходит</h3><ul><li>неподвижные предметы, которые можно обойти</li><li>матовые поверхности с рисунком, рёбрами или фактурой</li><li>ровный яркий свет без резких теней</li></ul></div>
+    <div><h3>Не подходит</h3><ul><li>стекло, зеркала и полированный металл</li><li>люди, животные и всё, что движется</li><li>тонкие провода и ремни: они выходят рваными</li></ul></div>
+  </div>
+  <p style="margin-top:2rem">Места, которые камера не увидела, приложение достраивает само и показывает их долю. Для точных измерений такие модели не предназначены.</p>
+</div></section>
+
+<section id="license"><div class="wrap">
+  <h2>Лицензия на сохранение файлов</h2>
+  <p style="margin-top:1rem">Съёмка, сборка и просмотр бесплатны. Лицензия нужна, чтобы сохранять модели в файл и отправлять их. Попробуйте на своём предмете, прежде чем покупать.</p>
+  <form id="order" class="buy" novalidate>
+    <fieldset>
+      <legend>Срок</legend>
+      <label class="term"><input type="radio" name="term" value="12 месяцев, 3990 руб." checked><b>1 год</b><span class="sum">3990&nbsp;₽</span><span class="best">Выгоднее всего: экономия 4290&nbsp;₽</span><span class="per">около 333&nbsp;₽ в месяц</span></label>
+      <label class="term"><input type="radio" name="term" value="6 месяцев, 2990 руб."><b>6 месяцев</b><span class="sum">2990&nbsp;₽</span><span>Экономия 1150&nbsp;₽</span><span class="per">около 498&nbsp;₽ в месяц</span></label>
+      <label class="term"><input type="radio" name="term" value="1 месяц, 690 руб."><b>1 месяц</b><span class="sum">690&nbsp;₽</span><span>Для разовой задачи</span><span class="per">690&nbsp;₽ в месяц</span></label>
+      <p class="hint" style="margin-top:.75rem">Экономия посчитана к цене помесячной покупки. Автопродления нет.</p>
+    </fieldset>
+    <div style="display:grid;gap:1.1rem">
+      <label class="f">Код устройства<input type="text" id="code" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="a1b2c3d4-e5f6a7b8-c9d0e1f2-a3b4c5d6" aria-describedby="codehint codeerr"><span class="hint" id="codehint">В приложении: «Настройки», затем «Копировать код устройства»</span><span class="err" id="codeerr" role="alert"></span></label>
+      <label class="f">Модель телефона<input type="text" id="phone" autocomplete="off" placeholder="Необязательно"></label>
+      <div class="row"><button class="btn" type="submit">Открыть письмо с заявкой</button><button class="btn quiet" type="button" id="copy">Скопировать заявку</button></div>
+      <p class="note" id="note" role="status"></p>
+      <p class="hint">Сайт не принимает оплату и не сохраняет введённое. Заявка уходит с вашей почты на <a href="mailto:djonros@gmail.com">djonros@gmail.com</a>, в ответ придут способ оплаты, а после неё файл лицензии. Откройте его в приложении.</p>
+    </div>
+  </form>
+  <ul class="rules">
+    <li>Одна лицензия работает на одном телефоне, интернет для проверки не нужен.</li>
+    <li>Когда срок закончится, модели останутся в приложении, закроется только сохранение в файл.</li>
+    <li>Код устройства может измениться, если удалить приложение или стереть его данные. Старая лицензия к новому коду не подойдёт, поэтому обновляйте приложение поверх установленного.</li>
+  </ul>
+</div></section>
+
+<section class="faq" id="faq" style="padding-top:0"><div class="wrap">
+  <h2>Вопросы</h2>
+  <details><summary>Подойдёт ли мой телефон?</summary><p>Нужны Android 10 или новее, 64-разрядный процессор и «Сервисы Google Play для AR». Проверьте модель в <a href="https://developers.google.com/ar/devices">списке устройств ARCore</a>. Лидар не нужен.</p></details>
+  <details><summary>Почему телефон предупреждает при установке?</summary><p>Файл скачивается с GitHub, а не из магазина, поэтому Android просит разрешить установку из этого источника. Скачивайте приложение только по ссылке с этой страницы.</p></details>
+  <details><summary>Есть ли версия для iPhone?</summary><p>Пока нет, приложение работает только на Android.</p></details>
+  <details><summary>Куда попадают мои фотографии?</summary><p>Никуда: они обрабатываются на телефоне. Подробности в <a href="privacy.html">политике конфиденциальности</a>.</p></details>
+</div></section>
+</main>
+<footer><div class="wrap"><span>Camlidar</span><a href="mailto:djonros@gmail.com">djonros@gmail.com</a><a href="privacy.html">Политика конфиденциальности</a><a href="https://github.com/Djonros/camlidar">GitHub</a></div></footer>
+<script src="app.js" defer></script>
+</body>
+</html>

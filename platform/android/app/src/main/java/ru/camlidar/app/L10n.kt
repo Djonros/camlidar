@@ -207,6 +207,7 @@ object L10n {
                     "прошу выслать мне лицензию Camlidar.\n\n" +
                     "Мой код устройства:\n$deviceCode\n\n" +
                     "Устройство: $deviceDescription\n\n" +
+                    "Срок (1 месяц, 6 месяцев или 1 год): \n\n" +
                     "Спасибо."
             },
             scanTitle = "Сканирование",
@@ -339,6 +340,7 @@ object L10n {
                     "please send me a Camlidar license.\n\n" +
                     "My device code:\n$deviceCode\n\n" +
                     "Device: $deviceDescription\n\n" +
+                    "Term (1 month, 6 months or 1 year): \n\n" +
                     "Thank you."
             },
             scanTitle = "Scan",

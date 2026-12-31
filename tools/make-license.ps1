@@ -113,9 +113,18 @@ Write-Host 'Мастер лицензий Camlidar'
 Write-Host '======================='
 Write-Host ''
 
-$product = 'onetime'
-$reply = Read-Host 'Тип лицензии: 1) разовая  2) подписка  [1]'
-if ($reply.Trim() -eq '2') { $product = 'subscription' }
+# Terms sold on the site (site/index.html). 4 = no expiry, for own devices.
+$product = 'subscription'
+$months = 0
+while ($true) {
+    $reply = Read-Host 'Срок: 1) 1 месяц  2) 6 месяцев  3) 1 год  4) без срока'
+    if ($reply) { $reply = $reply.Trim() }
+    if ($reply -eq '1') { $months = 1; break }
+    if ($reply -eq '2') { $months = 6; break }
+    if ($reply -eq '3') { $months = 12; break }
+    if ($reply -eq '4') { $product = 'onetime'; break }
+    Write-Host '  введите 1, 2, 3 или 4'
+}
 
 $device = $null
 while (-not $device) {
@@ -129,7 +138,8 @@ while (-not $device) {
 
 $expiry = 'none'
 if ($product -eq 'subscription') {
-    $default = (Get-Date (Get-Date).ToUniversalTime()).AddYears(1).ToString('yyyy-MM-dd')
+    # Expiry is midnight UTC: one extra day keeps the paid term whole.
+    $default = (Get-Date).ToUniversalTime().AddMonths($months).AddDays(1).ToString('yyyy-MM-dd')
     $raw = Read-Host "Срок действия YYYY-MM-DD UTC (пусто = $default)"
     $expiry = if ($raw) { $raw.Trim() } else { $default }
 }
