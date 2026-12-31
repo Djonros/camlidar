@@ -1,41 +1,101 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 
-// ---- license request: builds an email, nothing is sent from here ----
-function request() {
-  const input = $("code");
-  const hex = input.value.replace(/[-:\s]/g, "").toLowerCase();
-  const ok = /^[0-9a-f]{32}$/.test(hex);
-  input.setAttribute("aria-invalid", String(!ok));
-  $("codeerr").textContent = ok ? "" :
-    "Нужны 32 знака: цифры и буквы от a до f. Скопируйте код в приложении.";
-  if (!ok) {
-    input.focus();
+// ---- license order ----
+// YooKassa shop number. While empty the form writes an email; once YooKassa
+// has approved a shop for THIS site, put its number here and the same form
+// sends the buyer to the YooKassa payment page (docs/site.md).
+const SHOP_ID = "";
+const SITE = "https://djonros.github.io/camlidar/";
+
+if (SHOP_ID) {
+  for (const x of document.querySelectorAll("[data-pay]")) x.hidden = false;
+  for (const x of document.querySelectorAll("[data-mail]")) x.hidden = true;
+}
+const term = () => document.querySelector("[name=term]:checked");
+function label() {
+  if (SHOP_ID) $("send").textContent = "Оплатить " + term().dataset.sum + " \u20bd";
+}
+label();
+for (const x of document.querySelectorAll("[name=term]")) x.addEventListener("change", label);
+
+// Validated order, or null with the first problem focused.
+function order() {
+  const bad = [];
+  const check = (id, err, ok, text) => {
+    $(id).setAttribute("aria-invalid", String(!ok));
+    $(err).textContent = ok ? "" : text;
+    if (!ok) bad.push(id);
+  };
+  const hex = $("code").value.replace(/[-:\s]/g, "").toLowerCase();
+  check("code", "codeerr", /^[0-9a-f]{32}$/.test(hex),
+    "Нужны 32 знака: цифры и буквы от a до f. Скопируйте код в приложении.");
+  const email = $("email").value.trim();
+  if (SHOP_ID) {
+    check("email", "emailerr", /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
+      "Укажите почту, на неё придут лицензия и чек.");
+  }
+  const agreed = $("offer").checked && $("consent").checked;
+  $("checkerr").textContent = agreed ? "" : "Отметьте оба пункта, без них заказ не принять.";
+  if (!agreed) bad.push($("offer").checked ? "consent" : "offer");
+  if (bad.length) {
+    $(bad[0]).focus();
     return null;
   }
+  return { hex, email, months: term().value, sum: term().dataset.sum, name: term().dataset.name };
+}
+function letter(o) {
   const lines = [
     "Здравствуйте!", "", "Прошу выслать мне лицензию Camlidar.", "",
-    "Срок: " + document.querySelector("[name=term]:checked").value,
-    "Код устройства: " + hex.match(/.{8}/g).join("-"),
+    "Срок: " + o.name + ", " + o.sum + " руб.",
+    "Код устройства: " + o.hex.match(/.{8}/g).join("-"),
   ];
   const phone = $("phone").value.trim();
   if (phone) lines.push("Телефон: " + phone);
+  lines.push("", "С офертой и обработкой персональных данных согласен(на).");
   return lines.join("\r\n");
+}
+function pay(o) {
+  const form = document.createElement("form");
+  form.method = "post";
+  form.acceptCharset = "utf-8";
+  form.action = "https://yookassa.ru/integration/simplepay/payment";
+  const fields = {
+    shopId: SHOP_ID,
+    sum: o.sum,
+    // Shown with the payment: term and device code, all a license needs.
+    customerNumber: "Camlidar " + o.months + " мес " + o.hex,
+    cps_email: o.email,
+    shopSuccessURL: SITE + "thanks.html",
+  };
+  for (const [name, value] of Object.entries(fields)) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value;
+    form.append(input);
+  }
+  document.body.append(form);
+  form.submit();
 }
 $("order").addEventListener("submit", (e) => {
   e.preventDefault();
-  const body = request();
-  if (!body) return;
+  const o = order();
+  if (!o) return;
+  if (SHOP_ID) {
+    pay(o);
+    return;
+  }
   $("note").textContent =
     "Письмо должно открыться в почтовой программе. Если не открылось, скопируйте заявку и отправьте на djonros@gmail.com.";
   location.href = "mailto:djonros@gmail.com?subject=" +
-    encodeURIComponent("Запрос лицензии Camlidar") + "&body=" + encodeURIComponent(body);
+    encodeURIComponent("Запрос лицензии Camlidar") + "&body=" + encodeURIComponent(letter(o));
 });
 $("copy").addEventListener("click", async () => {
-  const body = request();
-  if (!body) return;
+  const o = order();
+  if (!o) return;
   try {
-    await navigator.clipboard.writeText(body);
+    await navigator.clipboard.writeText(letter(o));
     $("note").textContent = "Заявка скопирована. Отправьте её на djonros@gmail.com.";
   } catch {
     $("note").textContent = "Браузер не дал скопировать. Нажмите «Открыть письмо с заявкой».";
