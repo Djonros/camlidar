@@ -9,6 +9,10 @@ package ru.camlidar.app
 object LicenseInvite {
     const val OWNER_EMAIL = "djonros@gmail.com"
 
+    /** Terms and prices live on the site, so they change without a release. */
+    const val PRICES_URL = "https://djonros.github.io/camlidar/#license"
+    const val PRIVACY_URL = "https://djonros.github.io/camlidar/privacy.html"
+
     /** English subject kept as the owner's mail-filter key (see the test). */
     const val SUBJECT = "Camlidar license request"
 

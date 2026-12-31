@@ -75,6 +75,8 @@ data class UiText(
     val sourcePhotos: String,
     val loading: String,
     val about: String,
+    val prices: String,
+    val privacy: String,
     val version: String,
 ) {
     companion object {
@@ -161,6 +163,8 @@ data class UiText(
             sourcePhotos = "Исходные фото (.cmlscan)",
             loading = "Открываем…",
             about = "О приложении",
+            prices = "Сроки и цены",
+            privacy = "Политика конфиденциальности",
             version = "Версия %s",
         )
 
@@ -235,6 +239,8 @@ data class UiText(
             sourcePhotos = "Source photos (.cmlscan)",
             loading = "Opening…",
             about = "About",
+            prices = "Terms and prices",
+            privacy = "Privacy policy",
             version = "Version %s",
         )
     }

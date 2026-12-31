@@ -118,6 +118,10 @@ fun SettingsScreen(
         )
         Text(text = status, style = MaterialTheme.typography.bodyMedium)
 
+        OutlinedButton(onClick = { openPage(context, LicenseInvite.PRICES_URL) }) {
+            Text(text = t.prices)
+        }
+
         Text(
             text = s.howToActivate,
             style = MaterialTheme.typography.titleSmall,
@@ -226,9 +230,19 @@ fun SettingsScreen(
                 sub(s.backendLabel, backendName) + ", " +
                 sub(s.memoryLabel, "${memoryBudgetBytes / (1024L * 1024L)}"),
             style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(bottom = 24.dp),
         )
+        OutlinedButton(
+            onClick = { openPage(context, LicenseInvite.PRIVACY_URL) },
+            modifier = Modifier.padding(bottom = 24.dp),
+        ) {
+            Text(text = t.privacy)
+        }
     }
+}
+
+/** Opens a site page; a phone without a browser simply stays here. */
+private fun openPage(context: Context, url: String) {
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
 }
 
 /**
