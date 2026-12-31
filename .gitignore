@@ -55,3 +55,14 @@ license-priv.hex
 # camlidar-studio output (user scans)
 /results/
 /work/
+
+# studio orchestration test artifacts (tools/tests/studio_run, studio_resume)
+tools/tests/studio_run/
+tools/tests/studio_resume/
+
+# local sqlite probes
+database.db
+
+# stale local patches (superseded: content already merged to main)
+*.patch
+!platform/ios/*.patch
